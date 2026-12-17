@@ -94,6 +94,10 @@ enum LipFinish: Int, Hashable, Codable {
         self == .gloss || self == .oil || self == .shimmer
     }
 
+    var usesDynamicCameraReflections: Bool {
+        isWet || self == .satin
+    }
+
     /// Tint has a recognisable stained baseline while product density remains
     /// meaningful. A medium tint lands between medium satin and high matte.
     func pigmentCoverage(for density: LipstickDensity) -> Float {

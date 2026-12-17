@@ -1,6 +1,6 @@
 # Contour stability validation
 
-Measured on 2026-10-16 with `scripts/check_lip_temporal_stability.swift`.
+Measured on 2026-12-17 with `scripts/check_lip_temporal_stability.swift`.
 These are deterministic filter measurements, not a replay of a device recording.
 
 ## Method
@@ -35,17 +35,22 @@ unsupported point. A settled second observation can confirm a persistent new sha
 
 | Observation rate | Idle RMS, old -> new (px) | Quiet spike peak, old -> new (px) | Noisy 3px spike extra peak, old -> new (px) | Noisy 6px spike extra peak, old -> new (px) |
 | --- | --- | --- | --- | --- |
-| 15 Hz | 0.592 -> 0.418 | 3-6 -> 0.365 | 3.041 -> 0.403 | 6.034 -> 0.418 |
-| 30 Hz | 0.783 -> 0.377 | 3-6 -> 0.196 | 3.404 -> 0.145 | 6.398 -> 0.144 |
-| 60 Hz | 0.801 -> 0.332 | 3-6 -> 0.102 | 2.897 -> 0.210 | 5.895 -> 0.211 |
+| 10 Hz | 0.582 -> 0.338 | 3-6 -> 0.196 | 3.577 -> 0.160 | 6.576 -> 0.161 |
+| 15 Hz | 0.592 -> 0.328 | 3-6 -> 0.196 | 3.041 -> 0.195 | 6.034 -> 0.196 |
+| 30 Hz | 0.783 -> 0.335 | 3-6 -> 0.196 | 3.404 -> 0.045 | 6.398 -> 0.044 |
+| 60 Hz | 0.801 -> 0.313 | 3-6 -> 0.102 | 2.897 -> 0.136 | 5.895 -> 0.139 |
 
 | Observation rate | Opening 90% lag, old -> new (ms) | Smile 90% lag, old -> new (ms) | Fresh recovery confirmation |
 | --- | --- | --- | --- |
-| 15 Hz | 34.5 -> 15.7 | 413.6 -> 29.6 (29.9 without AR evidence) | 133.3 ms |
-| 30 Hz | 17.0 -> 2.2 | 452.7 -> 11.5 | 66.7 ms |
-| 60 Hz | 14.0 -> 8.3 | 488.6 -> 22.8 | 50.0 ms |
+| 10 Hz | 0.0 -> 0.0 (1.3 without AR evidence) | 323.3 -> 0.1 (4.2 without AR evidence) | Not tested |
+| 15 Hz | 34.5 -> 14.0 | 413.6 -> 15.1 (15.7 without AR evidence) | 133.3 ms |
+| 30 Hz | 17.0 -> 2.1 | 452.7 -> 5.1 | 66.7 ms |
+| 60 Hz | 14.0 -> 7.2 | 488.6 -> 11.3 | 50.0 ms |
 
-In the other expression cases, the two evidence paths have the same rounded 90% lag.
+The lag measures filter response at sample times. At 10 Hz only two sampling
+intervals cover the entire expression. A 0.0 ms crossing difference does not
+include waiting for a camera sample, inference, or display. In the other expression
+cases, the two evidence paths have the same rounded 90% lag.
 The large legacy smile delay includes its slow final settling and dead zone; it is
 not an estimate of total camera-to-display latency. An isolated spike leaves contour
 activity at zero. Twelve inconsistent candidates never confirm recovery, including
@@ -65,7 +70,27 @@ the newest pending frame and that non-monotonic or non-finite capture times are
 rejected. This measures scheduling capacity when the detector keeps up, not actual
 MediaPipe throughput on a device.
 
+With 300 captures over ten seconds and small capture-time jitter, the serious
+thermal profile allows 300 submissions during movement and 150 at rest. The
+critical profile allows 150 and 100. Pose or expression movement holds the
+faster mode for 135 ms. The 30 ms moving interval in serious state leaves
+headroom within the camera's 33.3 ms period.
+
+The previous point filter measured idle RMS of 0.418, 0.377 and 0.332 px at
+15, 30 and 60 Hz. Its smile delays with AR evidence were 29.6, 11.5 and
+22.8 ms. The tables above compare the current filter to the older global
+baseline. These tests isolate shape filtering from BGRA edge refinement,
+texture latency and display motion.
+
 ## Parameter rationale
+
+- Unconfirmed idle points share a bounded fraction of the displacement of
+  their two neighbours on the same arc. This preserves static curvature.
+  The idle dead zone is 0.45% of mouth width, clamped to 0.30-0.95 px before
+  stability weighting. Confirmed points have no dead zone.
+- Rigid jitter below 0.4% of mouth width (clamped to 0.24-0.60 px) uses a
+  bounded translation correction instead of prediction. A real translation
+  starts prediction without carrying the idle correction forward.
 
 - Spatial support uses three of five neighbours (two along the same lip section,
   three corresponding points on the other rings), direction cosine >= 0.55 and
@@ -77,8 +102,12 @@ MediaPipe throughput on a device.
   3-6 pixel spike peaks. Correction is bounded relative to the filtered point,
   so a spike's return cannot pull the mask toward the previous bad raw sample.
 - Unconfirmed coherent motion uses alpha up to 0.60, or 0.70 for a geometrically
-  valid large shape change. Confirmed motion uses 0.82-0.96. All alphas and stability
-  gains use elapsed-time response. An 80 ms trust hold lets a confirmed expression
+  valid large shape change. Confirmed motion uses 0.82-0.96. Coherent motion,
+  confirmed motion and stability gains use elapsed time. Other points use
+  at most 1/30 s per observation. At 15 Hz this reduced the isolated spike
+  peak from 0.365 to 0.196 px and idle RMS from 0.348 to 0.328 px without
+  changing the measured smile or opening delay.
+  An 80 ms trust hold lets a confirmed expression
   finish settling after raw velocity returns to zero; the smile check exposed a
   long settling tail without this hold.
 - Full contour activity needs spatially coherent coverage of at least 40% of the
@@ -100,7 +129,7 @@ The standalone test covers numerical filtering and consensus. ARKit/MediaPipe
 callback scheduling, real camera alignment, texture completion races, thermal load,
 and the visible recovery ramp require a supported iPhone.
 
-The cause of the reported four-second pause is not established. Camera and render
+The cause of the reported multi-second pauses is not established. Camera and render
 ages and processed-result age are emitted with the existing five-second performance
 summary, together with background/active events. ARSession interruptions/errors
 invalidate tracking. Existing throttled submit/callback diagnostics now include
@@ -110,3 +139,14 @@ results are checked again before publication, and long processing gaps invalidat
 the sequence. Compare these fields with existing preprocessing/surface times and
 camera/render rates to distinguish a stopped camera, detector/queue delay, and a
 render pause without inferring a cause from a late timeout alone.
+
+On device, compare a resting face, speech, smiles and head turns before and
+after heating. The renderer requests 30 FPS. ARSession delivers frames on a
+dedicated serial queue. Inspect the five-second `lip_performance` summaries
+in Release. Compare `captureGapMs` with `deliveryGapMs`, `renderGapMs` and
+`resultGapMs`. The half-second probes report peak `mainWaitMs` and
+`sessionWaitMs` with at most one probe pending per queue. A gap across all
+streams can also indicate suspension. Window maxima need not coincide.
+Compare `receiptAvgMs` and `receiptMaxMs` with `acceptAvgMs` to assess input
+age and check `textures` for repeated drops. Use Debug for detailed rejection
+reasons. Verify visible alignment against the camera image separately.

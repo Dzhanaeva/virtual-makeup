@@ -37,6 +37,8 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
     weak var sceneView: ARSCNView?
 
     private let ciContext = CIContext(options: [.cacheIntermediates: false])
+    let sessionQueue = DispatchQueue(label: "VirtualMakeup.ARFrames", qos: .userInteractive,
+                                     autoreleaseFrequency: .workItem)
     private let landmarkQueue = DispatchQueue(label: "VirtualMakeup.MediaPipeLandmarks", qos: .userInteractive)
     private let textureQueue = DispatchQueue(label: "VirtualMakeup.LipTexture", qos: .userInteractive)
     private let blushShineQueue = DispatchQueue(label: "VirtualMakeup.BlushShine", qos: .userInitiated)
@@ -74,6 +76,7 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
     private var lastAcceptedLandmarkTimestampInMilliseconds = -1
     private var lastLandmarkSubmitCaptureTime: CFTimeInterval?
     private var lastLandmarkSubmitPose: LipMotionPose?
+    private var landmarkMotionHold = LandmarkSubmitPacing.MotionHold() // detectionLock
     private var activeLiveFrame: PendingLiveFrame?
     private var faceSurfaceTopologyCache: FaceSurfaceTopologyCache?
     private var shouldExpandFaceSurfaceTopology = false
@@ -140,9 +143,9 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
     private var latestLipTextureTrackingEpoch: Int?
     private var latestLipTextureAnchorIdentifier: UUID?
     private var latestLipTextureViewportRevision: Int?
-    private var lastTextureMouthOpen: Bool?
-    private var pendingTextureMouthOpen: Bool?
-    private var pendingTextureMouthOpenSince: CFTimeInterval = 0
+    // meshStateLock owns this snapshot. Never retain a camera buffer with a displayed texture.
+    private var textureContourSample: AcceptedRealContourSample?
+    private var apertureMismatchSince: CFTimeInterval?
     private var lastLoggedMediaPipeLandmarkCount: Int?
     private var neutralMouthWidth: Float?
     private let lightingLock = NSLock()
@@ -213,7 +216,6 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
     // reducing A14 inference latency and GPU contention with SceneKit/Metal.
     // Lip texture resolution is independent and remains unchanged.
     private static let mediaPipeInputLongEdge: CGFloat = 512
-    private static let fastLandmarkMotionDelta: CGFloat = 0.055
     private static let maxExpressionPredictionHorizon: CFTimeInterval = 0.045
     private static let maxExpressionPredictionFactor: CFTimeInterval = 1.0
     private static let maxExpressionPredictionPixels: CGFloat = 2.0
@@ -253,10 +255,8 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
         resetLipTrackingAsync()
         let configuration = ARFaceTrackingConfiguration()
         configuration.isLightEstimationEnabled = true
-        // Keep SceneKit rendering at 60 FPS, but capture the TrueDepth stream
-        // at 30 FPS. Compared with the fastest camera mode, this usually gives
-        // the sensor more light per frame and lets us prefer a higher-resolution
-        // preview while ARKit still supplies render-time pose compensation.
+        // Match the display cadence to TrueDepth. Keep the existing preview
+        // resolution and the full landmark input for small, distant mouths.
         let supportedFormats = ARFaceTrackingConfiguration.supportedVideoFormats
         let preferredFrameRate = 30
         let preferredFormat = supportedFormats
@@ -282,9 +282,11 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
             )
         }
         performanceDiagnostics.start(
+            sessionQueue: sessionQueue,
             requestedCameraFPS: selectedFormat?.framesPerSecond ?? 0,
             requestedRenderFPS: sceneView?.preferredFramesPerSecond ?? 0,
-            minimumLandmarkSubmitInterval: minimumLandmarkSubmitInterval(motionDelta: 0)
+            minimumLandmarkSubmitInterval: LandmarkSubmitPacing.interval(
+                thermal: ProcessInfo.processInfo.thermalState, moving: false)
         )
         sceneView?.session.run(configuration, options: [.resetTracking, .removeExistingAnchors])
     }
@@ -567,7 +569,8 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
               currentTrackedFaceAnchorIdentifier() == faceAnchor.identifier else {
             return
         }
-        let mouthFrame = localMouthFrame(from: faceAnchor)
+        let mouthFrame = lipMeshRenderer.renderingMode == .faceSurface ?
+            localMouthFrame(from: faceAnchor) : nil
         let renderMotionSample = makeRenderLipMotionSample(
             for: faceAnchor,
             renderer: renderer,
@@ -691,8 +694,7 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         let receivedAt = CACurrentMediaTime()
-        performanceDiagnostics.recordCameraFrame(timestamp: frame.timestamp)
-        updateLipLightingEstimate(from: frame)
+        performanceDiagnostics.recordCameraFrame(timestamp: frame.timestamp, receivedAt: receivedAt)
 
         guard currentSessionIsActive() else { return }
         if noteCameraFrameGap(timestamp: frame.timestamp), claimTemporalGapReset() {
@@ -714,6 +716,15 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
             )
             return
         }
+        // Discard a queued callback only when ARKit already has a newer frame.
+        // Never use the newer frame's pose or image for this observation.
+        if sourceAgeAtReceipt > 0.185,
+           let latest = session.currentFrame, latest.timestamp - frame.timestamp > 0.060,
+           receivedAt - latest.timestamp < 0.15 {
+            performanceDiagnostics.recordLandmarkSkip()
+            return
+        }
+        updateLipLightingEstimate(from: frame)
         setCameraTrackingIsNormal(true)
 
         let viewport = currentViewport()
@@ -798,7 +809,12 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
             anchorIdentifier: faceAnchor.identifier,
             motionReference: motionReference,
             viewYawDegrees: viewYawDegrees,
-            viewPitchDegrees: viewPitchDegrees
+            viewPitchDegrees: viewPitchDegrees,
+            // Camera Z in face-local axes preserves left/right under device rotation.
+            shimmer: LipShimmer(cameraAxis: SIMD3(faceInCamera.columns.0.z,
+                                                   faceInCamera.columns.1.z,
+                                                   faceInCamera.columns.2.z),
+                                captureTime: frame.timestamp)
         )
 
         guard currentSessionIsActive(),
@@ -817,8 +833,10 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
                 viewportRevision: viewport.revision
             )
         )
-        offerReflectionFrame(context)
         offerLandmarkFrame(context)
+        if !lipTextureRenderer.supportsRealtimeCompositing {
+            offerReflectionFrame(context)
+        }
     }
 
     private func updateLipLightingEstimate(from frame: ARFrame) {
@@ -931,6 +949,7 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
         let motionReference: LipMotionPose
         let viewYawDegrees: CGFloat
         let viewPitchDegrees: CGFloat
+        let shimmer: LipShimmer
     }
 
     private struct LipMotionSample {
@@ -984,6 +1003,7 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
         let motionReference: LipMotionPose
         let viewYawDegrees: CGFloat
         let viewPitchDegrees: CGFloat
+        let shimmer: LipShimmer
         let engineIdentifier: ObjectIdentifier
     }
 
@@ -997,8 +1017,7 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
         let viewportSize: CGSize
         let renderScale: CGFloat
         let lightingFactor: CGFloat
-        let viewYawDegrees: CGFloat
-        let viewPitchDegrees: CGFloat
+        let shimmer: LipShimmer
         let excludesInnerMouth: Bool
         let lowLatency: Bool
         let generation: Int
@@ -1006,6 +1025,7 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
         let motionReference: LipMotionPose
         let motionDelta: CGFloat
         let sourceCaptureTime: CFTimeInterval
+        let shapeCaptureTime: CFTimeInterval
         let trackingEpoch: Int
         let anchorIdentifier: UUID
         let viewportRevision: Int
@@ -1072,7 +1092,13 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
             from: lastLandmarkSubmitPose,
             to: context.motionReference
         )
-        let minimumInterval = minimumLandmarkSubmitInterval(motionDelta: motionDelta)
+        let moving = landmarkMotionHold.update(
+            capturedAt: context.frameTimestamp,
+            motion: motionDelta,
+            expression: expressionMotionDelta(from: lastLandmarkSubmitPose, to: context.motionReference)
+        )
+        let thermal = ProcessInfo.processInfo.thermalState
+        let minimumInterval = LandmarkSubmitPacing.interval(thermal: thermal, moving: moving)
         performanceDiagnostics.recordMinimumLandmarkSubmitInterval(minimumInterval)
         if !LandmarkSubmitPacing.permits(
             capturedAt: context.frameTimestamp,
@@ -1088,6 +1114,12 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
                 latestPendingFrameContext = context
             }
             detectionLock.unlock()
+            // Only a camera frame skipped by the detector can add an
+            // intermediate reflection. Under heat, spend this budget on shape.
+            if thermal != .serious && thermal != .critical &&
+                lipTextureRenderer.supportsRealtimeCompositing {
+                offerReflectionFrame(context)
+            }
             return
         }
 
@@ -1259,6 +1291,7 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
             motionReference: context.motionReference,
             viewYawDegrees: context.viewYawDegrees,
             viewPitchDegrees: context.viewPitchDegrees,
+            shimmer: context.shimmer,
             engineIdentifier: engineIdentifier
         )
 
@@ -1588,8 +1621,10 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
             smoothedContour = detection.contour
             acceptedSmoothing = nil
         } else {
+            let target = renderingMode == .screenSpace2D ?
+                cameraRefinedContour(detection, frame: frame) : detection.contour
             let smoothed = adaptivelySmoothed(
-                detection.contour,
+                detection.contour, target: target,
                 alignedPrevious: alignedPreviousContour,
                 activityReference: alignedPreviousObservation,
                 elapsed: frame.frameTimestamp - (lastAcceptedContourCaptureTime ?? frame.frameTimestamp),
@@ -1725,15 +1760,14 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
             jawOpen: frame.motionReference.jawOpen,
             smile: frame.motionReference.smile,
             detectedOpening: detectedInnerOpening,
-            wasClosed: lastAcceptedMouthClosed
+            wasClosed: isReacquisition ? nil : lastAcceptedMouthClosed
         )
-        lastAcceptedMouthClosed = mouthIsClosed
-        stableContour.renderedInnerOpeningRatio =
-            mouthIsClosed ?
-                0 : max(
-                    detectedInnerOpening,
-                    frame.motionReference.opening * 0.85
-                )
+        stableContour.renderedInnerOpeningRatio = LipMouthClosure.filteredOpening(
+            detected: detectedInnerOpening, arOpening: frame.motionReference.opening,
+            closed: mouthIsClosed,
+            previous: isReacquisition ? nil : smoothedLipContour?.renderedInnerOpeningRatio,
+            elapsed: frame.frameTimestamp - (lastAcceptedContourCaptureTime ?? frame.frameTimestamp)
+        )
         if renderingMode == .screenSpace2D,
            max(frame.viewYawDegrees, frame.viewPitchDegrees) >= 12,
            let snapshot = frame.faceSurfaceSnapshot,
@@ -1796,6 +1830,7 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
         } ?? 0
 
         lastAcceptedLandmarkTimestampInMilliseconds = timestampInMilliseconds
+        lastAcceptedMouthClosed = mouthIsClosed
         smoothedLipContour = stableContour
         lastAcceptedRawContour = detection.contour
         lastAcceptedMotionPose = motionReference
@@ -1819,28 +1854,10 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
         )
 
         let textureNow = detectionAcceptedAt
-        if lipTextureRenderer.supportsRealtimeCompositing {
-            // The GPU compositor is bounded to a tiny 128x64 target, so the
-            // sampled lip relief can follow every accepted MediaPipe keyframe.
-            guard shouldSubmitTextureRender(
-                lowLatency: true,
-                now: textureNow
-            ) else {
-                return
-            }
-        } else {
-            // Compatibility fallback: avoid running the legacy per-pixel CPU
-            // compositor continuously because it competes with tracking.
-            let textureMouthIsOpen =
-                stableContour.effectiveInnerOpeningRatio >= 0.065
-            guard shouldSubmitStableTextureRender(
-                mouthOpen: textureMouthIsOpen,
-                hasTexture: currentLipMeshAvailability().texture,
-                now: textureNow
-            ) else {
-                return
-            }
-        }
+        guard shouldSubmitTextureRender(
+            visibility: stableContour.innerApertureVisibility,
+            realtime: lipTextureRenderer.supportsRealtimeCompositing, now: textureNow
+        ) else { return }
 
         textureStateLock.lock()
         let requestLinerStyle = linerRenderStyle
@@ -1856,8 +1873,7 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
             viewportSize: frame.viewportSize,
             renderScale: frame.renderScale,
             lightingFactor: currentLipLightingFactor(),
-            viewYawDegrees: frame.viewYawDegrees,
-            viewPitchDegrees: frame.viewPitchDegrees,
+            shimmer: frame.shimmer,
             excludesInnerMouth: true,
             lowLatency: true,
             generation: currentTextureGeneration(),
@@ -1865,6 +1881,7 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
             motionReference: motionReference,
             motionDelta: textureMotionDelta,
             sourceCaptureTime: frame.frameTimestamp,
+            shapeCaptureTime: frame.frameTimestamp,
             trackingEpoch: frame.trackingEpoch,
             anchorIdentifier: frame.anchorIdentifier,
             viewportRevision: frame.viewportRevision,
@@ -1970,6 +1987,28 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
                 inputToCaptured: frame.inputToCapturedImageTransform,
                 capturedToViewport: frame.capturedImageToViewportTransform)
         )
+    }
+
+    private func cameraRefinedContour(_ detection: LipDetection,
+                                      frame: PendingLiveFrame) -> LipContour {
+        let contour = detection.contour
+        guard max(abs(frame.viewYawDegrees), abs(frame.viewPitchDegrees)) < 42,
+              let pose = contour.pose,
+              let offsets = LipEdgeRefinement.offsets(
+                outer: contour.outer, inner: contour.inner, opening: contour.innerOpeningRatio,
+                imageToViewport: detection.imageToViewportTransform, buffer: detection.pixelBuffer
+              ) else { return contour }
+        var corrections: [Int: CGVector] = [:]
+        for (index, delta) in zip(Self.outerLipIndices + Self.innerLipIndices, offsets) {
+            if delta != .zero { corrections[index] = delta }
+        }
+        guard !corrections.isEmpty,
+              let refined = contour.offsettingScreenPoints(
+                using: corrections, amount: 1, maximumDisplacement: min(pose.width * 0.012, 1.25)
+              ), refined.isUsable(in: frame.viewportSize), hasReliableLipTopology(refined) else {
+            return contour
+        }
+        return refined
     }
 
     private func contourBoundToFaceSurface(_ surfaceContour: LipContour,
@@ -3009,10 +3048,12 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
               outerBounds.width > 1,
               outerBounds.height > 1,
               innerBounds.width > 1,
-              innerBounds.height > 1 else {
+              innerBounds.height.isFinite else {
             return false
         }
 
+        // A straight, sealed fold may have zero height. The surrounding
+        // surface triangles still have to pass the area and winding checks.
         let expandedOuter = outerBounds.insetBy(
             dx: -outerBounds.width * 0.18,
             dy: -outerBounds.height * 0.24
@@ -3543,6 +3584,7 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
         latestPendingFrameContext = nil
         lastLandmarkSubmitCaptureTime = nil
         lastLandmarkSubmitPose = nil
+        landmarkMotionHold = LandmarkSubmitPacing.MotionHold()
         detectionLock.unlock()
         return epoch
     }
@@ -3673,7 +3715,7 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
         meshStateLock.lock()
         let latestContourCaptureTime = latestMeshContourCaptureTime
         meshStateLock.unlock()
-        guard latestContourCaptureTime.map({ $0 <= context.frameTimestamp }) ?? false else {
+        guard latestContourCaptureTime == contourCaptureTime else {
             return
         }
         textureStateLock.lock()
@@ -3704,8 +3746,7 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
             viewportSize: context.viewportSize,
             renderScale: context.renderScale,
             lightingFactor: currentLipLightingFactor(),
-            viewYawDegrees: context.viewYawDegrees,
-            viewPitchDegrees: context.viewPitchDegrees,
+            shimmer: context.shimmer,
             excludesInnerMouth: true,
             lowLatency: true,
             generation: generation,
@@ -3713,6 +3754,7 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
             motionReference: context.motionReference,
             motionDelta: displacement,
             sourceCaptureTime: context.frameTimestamp,
+            shapeCaptureTime: contourCaptureTime,
             trackingEpoch: context.trackingEpoch,
             anchorIdentifier: context.anchorIdentifier,
             viewportRevision: context.viewportRevision,
@@ -3725,90 +3767,55 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
         renderTextureRequest(request)
     }
 
-    private func shouldSubmitTextureRender(lowLatency: Bool, now: CFTimeInterval) -> Bool {
+    private func shouldSubmitTextureRender(visibility: CGFloat, realtime: Bool,
+                                           now: CFTimeInterval) -> Bool {
         textureStateLock.lock()
-        defer {
-            textureStateLock.unlock()
+        defer { textureStateLock.unlock() }
+        meshStateLock.lock()
+        let installed = textureContourSample?.contour.innerApertureVisibility
+        meshStateLock.unlock()
+        let delta = installed.map { abs(visibility - $0) } ?? 1
+        let elapsed = lastTextureSubmitTime.map { now - $0 } ?? .infinity
+        if realtime {
+            // Coalesce a significant aperture change even inside the normal throttle.
+            guard delta >= 0.20 || elapsed >= Self.minLowLatencyTextureRenderInterval else {
+                return false
+            }
+        } else {
+            // A binary open/closed flag can strand a partial mask at the wrong
+            // coverage. Compare against what actually reached the renderer.
+            guard !isRenderingTexture,
+                  isLipTextureRefreshPending || installed == nil ||
+                    (delta > 0.04 && elapsed >= Self.minTextureRenderInterval) else {
+                return false
+            }
         }
-
-        let minimumInterval = lowLatency ?
-            Self.minLowLatencyTextureRenderInterval :
-            Self.minTextureRenderInterval
-
-        guard let lastTextureSubmitTime else {
-            lastTextureSubmitTime = now
-            return true
-        }
-
-        guard now - lastTextureSubmitTime >= minimumInterval else {
-            return false
-        }
-
-        self.lastTextureSubmitTime = now
-        return true
-    }
-
-    private func shouldSubmitStableTextureRender(mouthOpen: Bool,
-                                                 hasTexture: Bool,
-                                                 now: CFTimeInterval) -> Bool {
-        textureStateLock.lock()
-        defer {
-            textureStateLock.unlock()
-        }
-
-        if isRenderingTexture {
-            return false
-        }
-
-        if isLipTextureRefreshPending {
-            lastTextureMouthOpen = mouthOpen
-            pendingTextureMouthOpen = nil
-            pendingTextureMouthOpenSince = 0
-            lastTextureSubmitTime = now
-            return true
-        }
-
-        guard hasTexture else {
-            lastTextureMouthOpen = mouthOpen
-            pendingTextureMouthOpen = nil
-            pendingTextureMouthOpenSince = 0
-            lastTextureSubmitTime = now
-            return true
-        }
-
-        guard lastTextureMouthOpen != mouthOpen else {
-            pendingTextureMouthOpen = nil
-            pendingTextureMouthOpenSince = 0
-            return false
-        }
-
-        if pendingTextureMouthOpen != mouthOpen {
-            pendingTextureMouthOpen = mouthOpen
-            pendingTextureMouthOpenSince = now
-            return false
-        }
-
-        let requiredStableDuration: CFTimeInterval = mouthOpen ? 0.08 : 0.09
-        guard now - pendingTextureMouthOpenSince >= requiredStableDuration else {
-            return false
-        }
-
-        lastTextureMouthOpen = mouthOpen
-        pendingTextureMouthOpen = nil
-        pendingTextureMouthOpenSince = 0
         lastTextureSubmitTime = now
         return true
     }
 
-    private func isTextureRenderInFlight() -> Bool {
-        textureStateLock.lock()
-        let isInFlight = isRenderingTexture
-        textureStateLock.unlock()
-        return isInFlight
-    }
-
     private func renderTextureRequest(_ request: LipTextureRequest) {
         let textureStart = CACurrentMediaTime()
+        // Check before allocating GPU work, then revalidate on completion.
+        let monotonic = lipTextureRenderer.usesDynamicCameraReflections
+        textureStateLock.lock()
+        let obsolete = textureGeneration != request.generation ||
+            linerStyleRevision != request.linerStyleRevision ||
+            request.requestID <= latestInstalledTextureRequestID ||
+            (monotonic && request.sourceCaptureTime <= (latestInstalledTextureCaptureTime ?? -.infinity)) ||
+            (pendingTextureRequest.map { $0.requestID > request.requestID &&
+                $0.sourceCaptureTime >= request.sourceCaptureTime } ?? false)
+        textureStateLock.unlock()
+        let maxAge = currentLipMeshAvailability().texture ?
+            Self.maxTextureRequestAgeWithTexture : Self.maxInitialTextureRequestAge
+        guard !obsolete, request.trackingEpoch == currentLandmarkTrackingEpoch(),
+              currentTrackedFaceAnchorIdentifier() == request.anchorIdentifier,
+              currentViewport().revision == request.viewportRevision,
+              (0...maxAge).contains(textureStart - request.sourceCaptureTime) else {
+            performanceDiagnostics.recordTexture(.skippedBeforeRender)
+            advanceTextureQueue()
+            return
+        }
         lipTextureRenderer.makeTexture(
             contour: request.contour,
             pixelBuffer: request.pixelBuffer,
@@ -3819,8 +3826,7 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
             renderScale: request.renderScale,
             excludesInnerMouth: request.excludesInnerMouth,
             lightingFactor: request.lightingFactor,
-            viewYawDegrees: request.viewYawDegrees,
-            viewPitchDegrees: request.viewPitchDegrees,
+            shimmer: request.shimmer,
             lowLatency: request.lowLatency,
             motionDelta: request.motionDelta,
             completionQueue: textureQueue
@@ -3863,15 +3869,22 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
         // the current AR pose. Accept a fresh open-mouth mask through stronger
         // motion so an older closed mask cannot stretch across the teeth.
         let requestStillAligned = requestMotionDelta < 0.80
-        if let texture,
-           isTracked,
-           hasFreshShape,
-           availability.contour,
-           generationOK,
-           temporalContextIsCurrent,
-           requestStillFresh,
-           requestStillAligned,
-           installLatestLipTextureIfCurrent(texture, request: request) {
+        let outcome: LipPerformanceDiagnostics.TextureOutcome
+        if !isTracked || !hasFreshShape || !availability.contour {
+            outcome = .tracking
+        } else if !generationOK || !temporalContextIsCurrent {
+            outcome = .context
+        } else if !requestStillFresh {
+            outcome = .expired
+        } else if !requestStillAligned {
+            outcome = .motion
+        } else if let texture {
+            outcome = installLatestLipTextureIfCurrent(texture, request: request)
+        } else {
+            outcome = .renderFailure
+        }
+        performanceDiagnostics.recordTexture(outcome)
+        if outcome == .installed {
             markLipTextureDisplayed(sourceCapturedAt: request.sourceCaptureTime)
             LipDebugLog.throttled(
                 "lip_texture_accept",
@@ -3885,7 +3898,7 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
             LipDebugLog.throttled(
                 "lip_texture_reject",
                 interval: 0.6,
-                "lip_texture reject stableUV=true hasTexture=\(texture != nil) tracked=\(isTracked) freshShape=\(hasFreshShape) hasContour=\(availability.contour) generationOK=\(generationOK) temporalContextOK=\(temporalContextIsCurrent) newerPending=\(hasNewerRequestPending) freshRequestDiagnostic=\(requestStillFresh) alignedDiagnostic=\(requestStillAligned) sourceAge=\(String(format: "%.2f", sourceAge)) renderAge=\(String(format: "%.2f", renderRequestAge)) motion=\(String(format: "%.2f", requestMotionDelta)) requestID=\(request.requestID) latestRequestID=\(latestRequestID) requestGeneration=\(request.generation) currentGeneration=\(currentGeneration)"
+                "lip_texture reject reason=\(outcome.rawValue) stableUV=true hasTexture=\(texture != nil) tracked=\(isTracked) freshShape=\(hasFreshShape) hasContour=\(availability.contour) generationOK=\(generationOK) temporalContextOK=\(temporalContextIsCurrent) newerPending=\(hasNewerRequestPending) freshRequestDiagnostic=\(requestStillFresh) alignedDiagnostic=\(requestStillAligned) sourceAge=\(String(format: "%.2f", sourceAge)) renderAge=\(String(format: "%.2f", renderRequestAge)) motion=\(String(format: "%.2f", requestMotionDelta)) requestID=\(request.requestID) latestRequestID=\(latestRequestID) requestGeneration=\(request.generation) currentGeneration=\(currentGeneration)"
             )
         }
 
@@ -4232,7 +4245,8 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
 
 
     private func adaptivelySmoothed(
-        _ contour: LipContour,
+        _ rawContour: LipContour,
+        target: LipContour,
         alignedPrevious: LipContour?,
         activityReference: LipContour?,
         elapsed: CFTimeInterval,
@@ -4240,18 +4254,36 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
         fastShapeChange: Bool
     ) -> (contour: LipContour, parameters: ContourSmoothingParameters?) {
         guard let previous = alignedPrevious,
-              previous.outer.count == contour.outer.count,
-              previous.inner.count == contour.inner.count else {
-            return (contour, nil)
+              previous.outer.count == target.outer.count,
+              previous.inner.count == target.inner.count else {
+            return (target, nil)
         }
 
         let parameters = smoothingParameters(
-            for: contour,
+            for: rawContour,
             activityReference: activityReference,
             elapsed: elapsed,
             currentMotionPose: currentMotionPose,
             fastShapeChange: fastShapeChange
         )
+        let oldPoints = Self.attentionLipIndices.compactMap { previous.meshPointsByIndex[$0]?.screen }
+        let newPoints = Self.attentionLipIndices.compactMap { target.meshPointsByIndex[$0]?.screen }
+        let supported = LipTemporalStability.supportedTargets(
+            previous: oldPoints, current: newPoints,
+            motion: parameters.motion, stability: parameters.stability
+        )
+        var contour = target
+        if supported.count == 80 {
+            for (offset, index) in Self.attentionLipIndices.enumerated() {
+                guard let point = target.meshPointsByIndex[index] else { continue }
+                contour.meshPointsByIndex[index] = LipMeshPoint(
+                    screen: supported[offset], normalized: point.normalized, uv: point.uv)
+            }
+            // The attention rings store both arcs left-to-right. Contour
+            // polygons reverse the upper arc to close the winding.
+            contour.outer = Self.outerLipIndices.compactMap { contour.meshPointsByIndex[$0]?.screen }
+            contour.inner = Self.innerLipIndices.compactMap { contour.meshPointsByIndex[$0]?.screen }
+        }
         let pointOffsets = Dictionary(uniqueKeysWithValues:
             Self.attentionLipIndices.enumerated().map { ($0.element, $0.offset) }
         )
@@ -4356,13 +4388,7 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
     }
 
     private func mouthOpeningRatio(_ contour: LipContour) -> CGFloat {
-        guard let outerBounds = bounds(for: contour.outer),
-              let innerBounds = bounds(for: contour.inner),
-              outerBounds.width > 1 else {
-            return 0
-        }
-
-        return innerBounds.height / outerBounds.width
+        contour.innerOpeningRatio
     }
 
     private func smoothingParameters(
@@ -4435,11 +4461,9 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
             isStationary = true
         }
 
-        let maximumDeadZone = min(
-            max(currentPose.width * 0.0036, 0.26),
-            0.85
+        let deadZone = LipTemporalStability.idleDeadZone(
+            width: currentPose.width, stability: stability
         )
-        let deadZone = maximumDeadZone * stability
         let pointAlphas = LipTemporalStability.pointResponses(
             motion: motion,
             stability: stability,
@@ -4447,7 +4471,7 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
             elapsed: sampleInterval
         )
         let pointDeadZones = (0..<80).map { index in
-            deadZone * (1 - (motion?.pointActivity[index] ?? 0))
+            LipTemporalStability.pointDeadZone(motion: motion, index: index, idle: deadZone)
         }
         let sortedAlphas = pointAlphas.sorted()
         return ContourSmoothingParameters(
@@ -5188,22 +5212,21 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
         }
 
         let currentDistance = hypot(currentDelta.dx, currentDelta.dy)
-        let motionNoiseFloor = min(
-            max(sample.pose.width * 0.0015, 0.12),
-            0.35
-        )
-        guard currentDistance > motionNoiseFloor else {
+        if let offset = LipTemporalStability.idleTranslation(
+            delta: currentDelta, previousOffset: previousDelta == nil ? previousLead : .zero,
+            width: sample.pose.width, elapsed: sampleInterval
+        ) {
             latestRenderCenterDelta = nil
-            latestRenderPredictionLead = .zero
+            latestRenderPredictionLead = offset
             motionLock.unlock()
-            return sample
+            return applyingRigidLead(offset, to: sample)
         }
 
         var regularizedDelta = currentDelta
         var directionConfidence: CGFloat = previousDelta == nil ? 0.55 : 1
         if let previousDelta {
             let previousDistance = hypot(previousDelta.dx, previousDelta.dy)
-            if previousDistance > motionNoiseFloor {
+            if previousDistance > 0.0001 {
                 let directionCosine = min(
                     max(
                         (currentDelta.dx * previousDelta.dx +
@@ -5235,8 +5258,7 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
         latestRenderCenterDelta = regularizedDelta
 
         var requestedLead = CGVector.zero
-        if currentDistance > motionNoiseFloor,
-           directionConfidence > 0.01 {
+        if directionConfidence > 0.01 {
             let predictionHorizon = min(
                 sampleInterval * 0.58,
                 Self.maxRigidDisplayPredictionHorizon
@@ -5272,7 +5294,7 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
         }
         let lead = LipTemporalStability.rigidLead(
             requested: requestedLead,
-            previous: previousLead,
+            previous: previousDelta == nil ? .zero : previousLead,
             mouthWidth: sample.pose.width
         )
         latestRenderPredictionLead = lead
@@ -5665,23 +5687,6 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
         return candidate
     }
 
-    private func minimumLandmarkSubmitInterval(motionDelta: CGFloat) -> CFTimeInterval {
-        let fastMotion = motionDelta > Self.fastLandmarkMotionDelta ||
-            motionDelta == .greatestFiniteMagnitude
-        switch ProcessInfo.processInfo.thermalState {
-        case .critical:
-            return fastMotion ? 0.066 : 0.100
-        case .serious:
-            return fastMotion ? 0.034 : 0.050
-        case .fair:
-            return fastMotion ? 0.022 : LandmarkSubmitPacing.fairLowMotionInterval
-        case .nominal:
-            return fastMotion ? 0.016 : 0.025
-        @unknown default:
-            return fastMotion ? 0.025 : 0.040
-        }
-    }
-
     private func currentViewport() -> (size: CGSize,
                                        scale: CGFloat,
                                        orientation: UIInterfaceOrientation,
@@ -5727,9 +5732,6 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
         lastTextureSubmitTime = nil
         lastReflectionFrameSubmitTime = nil
         latestInstalledTextureCaptureTime = nil
-        lastTextureMouthOpen = nil
-        pendingTextureMouthOpen = nil
-        pendingTextureMouthOpenSince = 0
         textureStateLock.unlock()
     }
 
@@ -5921,6 +5923,12 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
         latestMeshContour = contour
         latestMeshContourCaptureTime = capturedAt
         latestMeshContourAcceptedAt = CACurrentMediaTime()
+        if let textureContourSample,
+           abs(textureContourSample.contour.innerApertureVisibility - contour.innerApertureVisibility) >= 0.20 {
+            apertureMismatchSince = apertureMismatchSince ?? latestMeshContourAcceptedAt
+        } else {
+            apertureMismatchSince = nil
+        }
         latestMeshMotionPose = motionReference
         latestMeshAnchorIdentifier = anchorIdentifier
         latestMeshViewportRevision = viewportRevision
@@ -5928,38 +5936,54 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
         meshStateLock.unlock()
     }
 
-    private func installLatestLipTextureIfCurrent(_ texture: LipTexture,
-                                                  request: LipTextureRequest) -> Bool {
-        let currentTrackingEpoch = currentLandmarkTrackingEpoch()
-        let currentAnchorIdentifier = currentTrackedFaceAnchorIdentifier()
-        let currentViewportRevision = currentViewport().revision
+    private func installLatestLipTextureIfCurrent(
+        _ texture: LipTexture, request: LipTextureRequest
+    ) -> LipPerformanceDiagnostics.TextureOutcome {
         let requiresMonotonicCapture = lipTextureRenderer.usesDynamicCameraReflections
+        guard currentLandmarkTrackingEpoch() == request.trackingEpoch,
+              currentTrackedFaceAnchorIdentifier() == request.anchorIdentifier,
+              currentViewport().revision == request.viewportRevision else { return .context }
 
         textureStateLock.lock()
+        defer { textureStateLock.unlock() }
         guard textureGeneration == request.generation,
-              linerStyleRevision == request.linerStyleRevision,
-              request.requestID > latestInstalledTextureRequestID,
-              (!requiresMonotonicCapture || request.sourceCaptureTime >
-                (latestInstalledTextureCaptureTime ?? -.greatestFiniteMagnitude)),
-              currentTrackingEpoch == request.trackingEpoch,
-              currentAnchorIdentifier == request.anchorIdentifier,
-              currentViewportRevision == request.viewportRevision else {
-            textureStateLock.unlock()
-            return false
+              linerStyleRevision == request.linerStyleRevision else { return .style }
+        guard request.requestID > latestInstalledTextureRequestID else { return .superseded }
+        if requiresMonotonicCapture, let latestInstalledTextureCaptureTime,
+           request.sourceCaptureTime <= latestInstalledTextureCaptureTime {
+            return .olderCapture
         }
 
         meshStateLock.lock()
+        defer { meshStateLock.unlock() }
+        guard let latestMeshContour, let latestMeshContourCaptureTime,
+              latestMeshTrackingEpoch == request.trackingEpoch,
+              latestMeshAnchorIdentifier == request.anchorIdentifier,
+              latestMeshViewportRevision == request.viewportRevision else { return .context }
+        let wanted = latestMeshContour.innerApertureVisibility
+        let incoming = request.contour.innerApertureVisibility
+        if request.shapeCaptureTime < latestMeshContourCaptureTime,
+           abs(wanted - incoming) >= 0.20,
+           let installed = textureContourSample,
+           abs(wanted - installed.contour.innerApertureVisibility) <= abs(wanted - incoming) {
+            return .aperture
+        }
+        apertureMismatchSince = abs(wanted - incoming) < 0.20 ? nil :
+            (apertureMismatchSince ?? CACurrentMediaTime())
+        textureContourSample = AcceptedRealContourSample(
+            contour: request.contour, capturedAt: request.shapeCaptureTime,
+            motionReference: request.motionReference, trackingEpoch: request.trackingEpoch,
+            anchorIdentifier: request.anchorIdentifier, viewportRevision: request.viewportRevision,
+            predictionEligible: false)
         latestLipTexture = texture
         latestLipTextureGeneration = request.generation
         latestLipTextureTrackingEpoch = request.trackingEpoch
         latestLipTextureAnchorIdentifier = request.anchorIdentifier
         latestLipTextureViewportRevision = request.viewportRevision
-        meshStateLock.unlock()
         latestInstalledTextureRequestID = request.requestID
         latestInstalledTextureCaptureTime = request.sourceCaptureTime
         isLipTextureRefreshPending = false
-        textureStateLock.unlock()
-        return true
+        return .installed
     }
 
     private func currentLipMeshState(
@@ -5971,10 +5995,16 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
         renderingMode: LipMeshRenderingMode
     ) -> LipMeshState? {
         meshStateLock.lock()
-        let contour = latestMeshContour
-        let contourCaptureTime = latestMeshContourCaptureTime
+        // Bridge one texture completion with its matching shape, transported
+        // normally by ARKit. Never stall the display or extend the freshness gate.
+        let paired = renderingMode == .screenSpace2D && LipMouthClosure.shouldHoldPair(
+            mismatchSince: apertureMismatchSince, now: CACurrentMediaTime(),
+            shapeTime: textureContourSample?.capturedAt, latestTime: latestMeshContourCaptureTime
+        ) ? textureContourSample : nil
+        let contour = paired?.contour ?? latestMeshContour
+        let contourCaptureTime = paired?.capturedAt ?? latestMeshContourCaptureTime
         let contourAcceptedAt = latestMeshContourAcceptedAt
-        let contourMotionPose = latestMeshMotionPose
+        let contourMotionPose = paired?.motionReference ?? latestMeshMotionPose
         let contourAnchorIdentifier = latestMeshAnchorIdentifier
         let contourViewportRevision = latestMeshViewportRevision
         let contourTrackingEpoch = latestMeshTrackingEpoch
@@ -6947,6 +6977,8 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
         latestMeshViewportRevision = nil
         latestMeshTrackingEpoch = nil
         latestLipTexture = nil
+        textureContourSample = nil
+        apertureMismatchSince = nil
         latestLipTextureGeneration = nil
         latestLipTextureTrackingEpoch = nil
         latestLipTextureAnchorIdentifier = nil

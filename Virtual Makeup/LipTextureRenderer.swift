@@ -14,6 +14,7 @@ final class LipTextureRenderer {
         let blurred: RGBColor
         let highlightSurround: RGBColor
         let highlightConfidence: Float
+        let toothSupport: Float
     }
 
     private struct CameraMaterialSignals {
@@ -47,11 +48,6 @@ final class LipTextureRenderer {
         let pigment: RGBColor
         let reflection: RGBColor
         let reflectionCoverage: Float
-    }
-
-    private struct ShimmerLayer {
-        let color: RGBColor
-        let coverage: Float
     }
 
     private struct ProceduralTextureKey: Equatable {
@@ -101,6 +97,7 @@ final class LipTextureRenderer {
 
     private struct CanonicalLipSample {
         let point: CGPoint
+        let insideAperture: Bool
         let alpha: Float
         let recessShade: Float
         let outerDistance: CGFloat
@@ -108,6 +105,7 @@ final class LipTextureRenderer {
     }
 
     private struct CanonicalAlphaSample {
+        let insideAperture: Bool
         let alpha: Float
         let recessShade: Float
         let outerDistance: CGFloat
@@ -283,6 +281,7 @@ final class LipTextureRenderer {
             }
             return CanonicalLipSample(
                 point: screen,
+                insideAperture: alphaSample.insideAperture,
                 alpha: alphaSample.alpha,
                 recessShade: alphaSample.recessShade,
                 outerDistance: alphaSample.outerDistance,
@@ -298,7 +297,13 @@ final class LipTextureRenderer {
             // Reach zero before the polygon mesh boundary. Otherwise SceneKit
             // exposes its straight outer edge even when the texture itself is
             // filtered linearly.
-            let featherWidth: CGFloat = 4.75 / 192.0
+            let side = abs(u - 0.5) * 2
+            let lower = Self.smoothStep(edge0: 0.44, edge1: 0.58, value: topV)
+            let bow = (1 - lower) * (1 - Self.smoothStep(
+                edge0: 0, edge1: 0.22, value: abs(side - 0.20)))
+            let corners = Self.smoothStep(edge0: 0.58, edge1: 0.84, value: side)
+            let featherWidth: CGFloat = (4.75 / 192.0) *
+                (1 + 0.12 * lower + 0.14 * corners - 0.10 * bow)
             let outerCoverage = pow(Self.smoothStep(
                 edge0: 0,
                 edge1: featherWidth,
@@ -314,6 +319,7 @@ final class LipTextureRenderer {
                 return nil
             }
             return CanonicalAlphaSample(
+                insideAperture: edgeDistances.isInsideAperture,
                 alpha: Float(outerCoverage * innerCoverage),
                 recessShade: excludesInnerMouth ? Float(
                     LipInnerBoundaryLayout.recessShade(
@@ -597,8 +603,7 @@ final class LipTextureRenderer {
     }
 
     var usesDynamicCameraReflections: Bool {
-        let finish = currentLipstickStyle().finish
-        return finish == .gloss || finish == .oil || finish == .satin
+        currentLipstickStyle().finish.usesDynamicCameraReflections
     }
 
     @discardableResult
@@ -679,8 +684,7 @@ final class LipTextureRenderer {
                      renderScale: CGFloat,
                      excludesInnerMouth: Bool,
                      lightingFactor: CGFloat,
-                     viewYawDegrees: CGFloat,
-                     viewPitchDegrees: CGFloat,
+                     shimmer: LipShimmer,
                      lowLatency: Bool = false,
                      motionDelta: CGFloat = 0,
                      completionQueue: DispatchQueue,
@@ -699,8 +703,7 @@ final class LipTextureRenderer {
                            imageSize: imageSize, viewportSize: viewportSize,
                            renderScale: renderScale, excludesInnerMouth: excludesInnerMouth,
                            lightingFactor: lightingFactor,
-                           viewYawDegrees: viewYawDegrees,
-                           viewPitchDegrees: viewPitchDegrees,
+                           shimmer: shimmer,
                            lowLatency: lowLatency,
                            motionDelta: motionDelta, metalWasAvailable: metalWasAvailable)
         }
@@ -718,8 +721,7 @@ final class LipTextureRenderer {
             finish: style.finish, materialProfile: style.materialProfile,
             shadingDebugMode: style.shadingDebugMode, lowLatency: lowLatency,
             motionDelta: motionDelta,
-            viewYawDegrees: viewYawDegrees,
-            viewPitchDegrees: viewPitchDegrees,
+            shimmer: shimmer,
             completionQueue: completionQueue
         ) { [self] texture in
             if let texture {
@@ -747,8 +749,7 @@ final class LipTextureRenderer {
                      renderScale: CGFloat,
                      excludesInnerMouth: Bool,
                      lightingFactor: CGFloat,
-                     viewYawDegrees: CGFloat,
-                     viewPitchDegrees: CGFloat,
+                     shimmer: LipShimmer,
                      lowLatency: Bool,
                      motionDelta: CGFloat,
                      metalWasAvailable: Bool) -> LipTexture? {
@@ -810,7 +811,7 @@ final class LipTextureRenderer {
                                                      in: viewportSize).inverted()
         let usesCameraHighlight = style.finish == .gloss ||
             style.finish == .oil || style.finish == .satin
-        let inverseImageTransform = usesCameraHighlight ?
+        let inverseImageTransform = style.finish.usesDynamicCameraReflections ?
             imageToViewportTransform.inverted() : legacyInverse
         let sourceWidth = CVPixelBufferGetWidth(pixelBuffer)
         let sourceHeight = CVPixelBufferGetHeight(pixelBuffer)
@@ -862,7 +863,6 @@ final class LipTextureRenderer {
                 }
 
                 let edgeNoise = Self.edgeNoise(maskAlpha: sample.alpha, x: x, y: y, frame: .zero)
-                let pigmentVariation = Self.stableLipPigmentVariation(u: u, topV: topV)
                 let trustedCameraSample = cameraSample
                 let lipBase = trustedCameraSample?.base ?? Self.stableLipBaseColor(u: u, topV: topV)
                 let pigmentDistribution = style.finish == .tint ?
@@ -870,24 +870,24 @@ final class LipTextureRenderer {
                         outerDistance: sample.outerDistance,
                         innerDistance: sample.innerDistance
                     ) : 1
-                let baseAlpha = min(
-                    sample.alpha *
-                    edgeNoise *
-                    pigmentVariation.alpha,
-                    1
-                )
+                let transfer: Float
                 let mouthCameraCoverage: Float
-                if trustedCameraSample != nil,
-                   style.shadingDebugMode != .capturedShape {
-                    mouthCameraCoverage = Self.innerMouthCameraCoverage(
-                        base: lipBase,
-                        topV: topV,
-                        opening: sampler.innerApertureVisibility
-                    )
+                if let camera = trustedCameraSample, style.shadingDebugMode != .capturedShape {
+                    let light = Self.luminance(camera.base)
+                    let medium = max(Self.luminance(camera.highlightSurround), 0.0045)
+                    let grain = LipTextureNoise.value(gridX: Float(u) * 120, gridY: Float(topV) * 30)
+                    transfer = LipInnerBoundaryLayout.pigmentTransfer(
+                        grain: grain, relief: (light - medium) / max(light + medium, 0.04),
+                        matte: style.finish == .matte)
+                    let tooth = sample.insideAperture ? LipInnerBoundaryLayout.toothGuard(
+                        center: Self.toothProbability(Self.linearToSRGB(camera.base)),
+                        support: camera.toothSupport, opening: Float(sampler.innerApertureVisibility)) : 0
+                    mouthCameraCoverage = 1 - tooth * 0.98
                 } else {
+                    transfer = 1
                     mouthCameraCoverage = 1
                 }
-                let alpha = baseAlpha * mouthCameraCoverage
+                let alpha = sample.alpha * edgeNoise * mouthCameraCoverage
                 let pigmentRGB = Self.sRGBToLinear(style.color)
                 if let cameraSample = trustedCameraSample {
                     toneMap[mapIndex] = Self.cameraTone(
@@ -910,7 +910,7 @@ final class LipTextureRenderer {
                 let shineGeometry = sampler.shineGeometry(u: u, topV: topV)
                 materialInputs[mapIndex] = PixelMaterialInput(
                     alpha: alpha,
-                    pigmentDistribution: pigmentDistribution,
+                    pigmentDistribution: pigmentDistribution * transfer,
                     recessShade: sample.recessShade,
                     lipBase: lipBase,
                     highlightSurround:
@@ -940,10 +940,6 @@ final class LipTextureRenderer {
             lowLatency: lowLatency,
             motionDelta: motionDelta
         )
-        let shimmerYawRadians = viewYawDegrees.isFinite ?
-            Float(min(max(viewYawDegrees, 0), 65) * .pi / 180) : 0
-        let shimmerPitchRadians = viewPitchDegrees.isFinite ?
-            Float(min(max(viewPitchDegrees, 0), 65) * .pi / 180) : 0
         for mapIndex in materialInputs.indices {
             guard let input = materialInputs[mapIndex] else {
                 continue
@@ -971,7 +967,7 @@ final class LipTextureRenderer {
                 shadingDebugMode: style.shadingDebugMode
             )
             let pigmentCoverage = style.shadingDebugMode == .capturedShape ? 1 :
-                style.materialProfile.pigmentCoverage * input.pigmentDistribution
+                min(style.materialProfile.pigmentCoverage * input.pigmentDistribution, 1)
             let reflectionCoverage = appearance.reflectionCoverage
             highlightMotionMask?[mapIndex] = reflectionCoverage
             let baseCoverage = reflectionCoverage +
@@ -990,27 +986,21 @@ final class LipTextureRenderer {
             var materialCoverage = baseCoverage
             var materialPremultiplied = basePremultiplied
             if style.finish == .shimmer && style.shadingDebugMode == .off {
-                let layer = Self.shimmerLayer(
-                    materialLuminance: Self.luminance(appearance.pigment),
-                    reflectionCoverage: reflectionCoverage,
-                    u: (Float(mapIndex % pixelWidth) + 0.5) / Float(pixelWidth),
-                    v: (Float(mapIndex / pixelWidth) + 0.5) / Float(pixelHeight),
-                    viewYawRadians: shimmerYawRadians,
-                    viewPitchRadians: shimmerPitchRadians,
-                    intensity: style.materialProfile.shimmerIntensity,
-                    sampler: sampler,
-                    pixelWidth: pixelWidth,
-                    pixelHeight: pixelHeight
-                )
-                materialCoverage = layer.coverage +
-                    baseCoverage * (1 - layer.coverage)
+                let u = (Float(mapIndex % pixelWidth) + 0.5) / Float(pixelWidth)
+                let v = Float(input.topV)
+                let light = LipShimmer.illumination(center: Self.luminance(input.lipBase),
+                                                     surround: Self.luminance(input.highlightSurround))
+                let layer = shimmer.coat(uv: SIMD2(u, v), width: Float(pixelWidth),
+                                         light: light, shine: reflectionCoverage,
+                                         intensity: style.materialProfile.shimmerIntensity) {
+                    sampler.shimmerParticleInnerGate(u: CGFloat(u), topV: input.topV,
+                        pixelWidth: pixelWidth, pixelHeight: pixelHeight)
+                }
+                materialCoverage = layer.w + baseCoverage * (1 - layer.w)
                 materialPremultiplied = RGBColor(
-                    red: layer.color.red * layer.coverage +
-                        basePremultiplied.red * (1 - layer.coverage),
-                    green: layer.color.green * layer.coverage +
-                        basePremultiplied.green * (1 - layer.coverage),
-                    blue: layer.color.blue * layer.coverage +
-                        basePremultiplied.blue * (1 - layer.coverage)
+                    red: layer.x + basePremultiplied.red * (1 - layer.w),
+                    green: layer.y + basePremultiplied.green * (1 - layer.w),
+                    blue: layer.z + basePremultiplied.blue * (1 - layer.w)
                 )
             }
             let outputAlpha = effectiveAlpha * materialCoverage
@@ -1990,8 +1980,8 @@ final class LipTextureRenderer {
             let corner = smoothStep((abs(arc - 0.5) * 2 - 0.62) / 0.34)
             let innerEdge = smoothStep((across - 0.78) / 0.20)
             let seamSuppression: Float = isWet ?
-                0.30 + 0.28 * apertureClosure :
-                0.74 + 0.18 * apertureClosure
+                0.24 + 0.30 * apertureClosure :
+                0.66 + 0.22 * apertureClosure
             let guardedLight = light * boundaryGate *
                 (1 - corner * 0.82) * (1 - innerEdge * seamSuppression) *
                 (finish == .gloss ? lowerLipMembership : 1)
@@ -2447,24 +2437,6 @@ final class LipTextureRenderer {
         )
     }
 
-    private static func innerMouthCameraCoverage(
-        base: RGBColor,
-        topV: CGFloat,
-        opening: CGFloat
-    ) -> Float {
-        let srgb = linearToSRGB(base)
-        let maximum = max(srgb.red, max(srgb.green, srgb.blue))
-        let minimum = min(srgb.red, min(srgb.green, srgb.blue))
-        let saturation = maximum > 0.001 ? (maximum - minimum) / maximum : 0
-        let luma = srgb.red * 0.299 + srgb.green * 0.587 + srgb.blue * 0.114
-        let toothProbability = smoothStep((luma - 0.64) / 0.18) *
-            (1 - smoothStep((saturation - 0.16) / 0.14))
-        let seamRegion = 1 - smoothStep((abs(Float(topV) - 0.50) - 0.018) / 0.067)
-        let toothGuard = toothProbability * seamRegion *
-            smoothStep((Float(opening) - 0.24) / 0.22)
-        return 1 - toothGuard * 0.98
-    }
-
     /// One at the inner lip boundary and progressively softer toward the
     /// outside contour. Distances make the gradient follow each real lip half
     /// instead of assuming a fixed horizontal band in the texture.
@@ -2673,7 +2645,7 @@ final class LipTextureRenderer {
                 base: base,
                 blurred: base,
                 highlightSurround: base,
-                highlightConfidence: 0
+                highlightConfidence: 0, toothSupport: 0
             )
         }
 
@@ -2777,11 +2749,23 @@ final class LipTextureRenderer {
             highlightConfidence = smoothStep((validWeight - 0.5) / 1.3)
         }
 
+        var support: Float = 0
+        if toothProbability(baseSRGB) > 0 {
+            for offset in [CGPoint(x: 1, y: 0), CGPoint(x: -1, y: 0),
+                           CGPoint(x: 0, y: 1), CGPoint(x: 0, y: -1)] {
+                if let pixel = samplePixel(
+                    at: CGPoint(x: imagePoint.x + offset.x, y: imagePoint.y + offset.y),
+                    baseAddress: baseAddress, bytesPerRow: bytesPerRow, width: width, height: height
+                ) {
+                    support += toothProbability(pixel)
+                }
+            }
+        }
         return CameraLipSample(
             base: base,
             blurred: blurred,
             highlightSurround: highlightSurround,
-            highlightConfidence: highlightConfidence
+            highlightConfidence: highlightConfidence, toothSupport: support
         )
     }
 
@@ -2840,88 +2824,6 @@ final class LipTextureRenderer {
         let color = broad * 0.70 + crease * 0.20 + verticalCrease * 0.10
         let alpha = 0.990 + (broad - 0.5) * 0.010 + (verticalCrease - 0.5) * 0.006
         return (max(0.975, min(alpha, 1.008)), color)
-    }
-
-    private static func shimmerLayer(materialLuminance: Float,
-                                      reflectionCoverage: Float,
-                                      u: Float, v: Float,
-                                      viewYawRadians: Float,
-                                      viewPitchRadians: Float,
-                                      intensity: Float,
-                                      sampler: CanonicalLipSampler,
-                                      pixelWidth: Int,
-                                      pixelHeight: Int) -> ShimmerLayer {
-        let grain = LipTextureNoise.value(gridX: u * 96, gridY: v * 48)
-        var light = smoothStep((materialLuminance - 0.025) / 0.195)
-        let shapeLight = smoothStep((reflectionCoverage - 0.02) / 0.20)
-        light = max(light, 0.45 * shapeLight)
-        let angle = smoothStep((viewYawRadians + viewPitchRadians * 0.6) / 0.7)
-        let colourShift = clamp01(0.45 + (grain - 0.5) * 0.55 +
-            0.24 * sin(viewYawRadians * 2.2 + viewPitchRadians * 1.3))
-        let pearlColour = mixColor(
-            RGBColor(red: 1, green: 0.76, blue: 0.68),
-            RGBColor(red: 0.79, green: 0.77, blue: 1),
-            amount: colourShift
-        )
-        let pearlCoverage = clamp01((0.05 + 0.13 * shapeLight) * light *
-            (0.45 + 0.55 * grain) * (0.78 + 0.22 * angle) *
-            min(max(intensity, 0), 4))
-
-        let gridX = u * 96
-        let gridY = v * 48
-        let particleHash = LipTextureNoise.hash(
-            x: UInt32(floor(gridX)), y: UInt32(floor(gridY))
-        )
-        guard particleHash % 8 == 0 else {
-            return ShimmerLayer(color: pearlColour, coverage: pearlCoverage)
-        }
-        let bright = (particleHash >> 11) % 11 == 0
-        let dx = gridX - floor(gridX) - 0.5
-        let dy = gridY - floor(gridY) - 0.5
-        let radius = sqrt(dx * dx + dy * dy)
-        let start: Float = bright ? 0.25 : 0.15
-        let end: Float = bright ? 0.62 : 0.70
-        let particle = 1 - smoothStep((radius - start) / (end - start))
-        let reflectedLight = (0.35 + 0.65 * light) *
-            (0.70 + 0.30 * shapeLight) * (0.85 + 0.15 * angle)
-        let particleStrength = min(
-            particle * (bright ? 1.60 : 0.65) * reflectedLight *
-                min(max(intensity / 3, 0), 1.33),
-            0.92
-        ) * sampler.shimmerParticleInnerGate(
-            u: CGFloat(u), topV: CGFloat(v),
-            pixelWidth: pixelWidth, pixelHeight: pixelHeight
-        )
-        let particleColour: RGBColor
-        switch (particleHash >> 16) & 3 {
-        case 0:
-            particleColour = RGBColor(red: 1, green: 0.86, blue: 0.72)
-        case 1:
-            particleColour = RGBColor(red: 1, green: 0.78, blue: 0.90)
-        case 2:
-            particleColour = RGBColor(red: 0.85, green: 0.80, blue: 1)
-        default:
-            particleColour = RGBColor(red: 0.78, green: 0.92, blue: 1)
-        }
-        let reflectionColour = bright ? mixColor(
-            particleColour,
-            RGBColor(red: 1, green: 1, blue: 1),
-            amount: 0.55
-        ) : particleColour
-        let coverage = particleStrength +
-            pearlCoverage * (1 - particleStrength)
-        guard coverage > 0.0001 else {
-            return ShimmerLayer(color: pearlColour, coverage: 0)
-        }
-        let pearlWeight = pearlCoverage * (1 - particleStrength)
-        return ShimmerLayer(color: RGBColor(
-            red: (reflectionColour.red * particleStrength +
-                pearlColour.red * pearlWeight) / coverage,
-            green: (reflectionColour.green * particleStrength +
-                pearlColour.green * pearlWeight) / coverage,
-            blue: (reflectionColour.blue * particleStrength +
-                pearlColour.blue * pearlWeight) / coverage
-        ), coverage: coverage)
     }
 
     private static func stableWave(u: CGFloat,

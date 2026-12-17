@@ -39,6 +39,7 @@ final class MetalLipColorCompositor {
         let optical: SIMD4<Float>
         let surfaceUV: SIMD2<Float>
         let lowerLipMembership: Float
+        let innerMembership: Float
     }
 
     private struct Uniforms {
@@ -86,6 +87,7 @@ final class MetalLipColorCompositor {
         var viewYawRadians: Float
         var viewPitchRadians: Float
         var shimmerIntensity: Float
+        var shimmerPhase: Float
         var innerPointCount: UInt32
         var apertureOpening: Float
         var particleInsetScale: Float
@@ -201,6 +203,7 @@ final class MetalLipColorCompositor {
         float4 optical;
         float2 surfaceUV;
         float lowerLipMembership;
+        float innerMembership;
     };
 
     struct LipUniforms {
@@ -260,6 +263,7 @@ final class MetalLipColorCompositor {
         float viewYawRadians;
         float viewPitchRadians;
         float shimmerIntensity;
+        float shimmerPhase;
         uint innerPointCount;
         float apertureOpening;
         float particleInsetScale;
@@ -283,11 +287,12 @@ final class MetalLipColorCompositor {
         float4 optical;
         float2 surfaceUV;
         float lowerLipMembership;
+        float innerMembership;
     };
 
     struct LipFragmentOutput {
         float4 material [[color(0)]];
-        float shine [[color(1)]];
+        float2 shine [[color(1)]];
     };
 
     struct LipFeatherUniforms {
@@ -323,6 +328,7 @@ final class MetalLipColorCompositor {
         output.optical = inputVertex.optical;
         output.surfaceUV = inputVertex.surfaceUV;
         output.lowerLipMembership = inputVertex.lowerLipMembership;
+        output.innerMembership = inputVertex.innerMembership;
         return output;
     }
 
@@ -519,6 +525,18 @@ final class MetalLipColorCompositor {
         return float4(lip_linear_to_srgb(shaded), 1.0);
     }
 
+    float lip_uv_noise(float2 canonicalUV);
+
+    float lip_tooth_guard(float center, float support, float opening) {
+        return center * smoothstep(0.65, 2.25, support) *
+            smoothstep(0.05, 0.42, opening);
+    }
+
+    float lip_pigment_transfer(float grain, float relief, bool matte) {
+        float variation = (grain - 0.5) * 0.036 + clamp(relief, -0.5, 0.5) * 0.044;
+        return 0.989 + variation * (matte ? 1.0 : 0.55);
+    }
+
     fragment LipFragmentOutput lip_fragment(
         LipRaster input [[stage_in]],
         constant LipUniforms &uniforms [[buffer(0)]],
@@ -556,7 +574,7 @@ final class MetalLipColorCompositor {
                 lip_srgb_to_linear(float3(targetValue)),
                 1.0
             );
-            debugOutput.shine = 0.0;
+            debugOutput.shine = float2(0.0);
             return debugOutput;
         }
         if (isSatin && rawTargetValue > 0.82) {
@@ -660,9 +678,27 @@ final class MetalLipColorCompositor {
         bool isOil = uniforms.finish > 2.5 && uniforms.finish < 3.5;
         bool isShimmer = uniforms.finish > 4.5 && uniforms.finish < 5.5;
         bool isWet = isGloss || isOil || isShimmer;
-        float toothGuard = lip_tooth_probability(baseSRGB) *
-            smoothstep(0.24, 0.46, openMouth) *
-            innerSeamRegion;
+        // Only fill triangles have three inner vertices. A single bright
+        // highlight on the lip must not punch a hole in the pigment.
+        float toothGuard = 0.0;
+        float tooth = lip_tooth_probability(baseSRGB);
+        if (input.innerMembership > 0.9999 && openMouth > 0.05 && tooth > 0.0) {
+            float support = 0.0;
+            for (int axis = 0; axis < 4; ++axis) {
+                float sign = (axis & 1) == 0 ? -1.0 : 1.0;
+                float2 offset = axis < 2 ? float2(sign, 0.0) : float2(0.0, sign);
+                support += lip_tooth_probability(cameraTexture.sample(cameraSampler,
+                    input.sourceUV + offset * uniforms.sourceTexelSize).rgb);
+            }
+            toothGuard = lip_tooth_guard(tooth, support, openMouth);
+        }
+
+        // Stable deposit follows fine creases, without changing reflection density.
+        float grain = lip_uv_noise(float2(input.canonicalUV.x, textureY) *
+            float2(1.25, 0.625));
+        float relief = (baseLuminance - mediumLuminance) /
+            max(baseLuminance + mediumLuminance, 0.04);
+        float transfer = lip_pigment_transfer(grain, relief, isMatte);
 
         float currentShine = 0.0;
         if (uniforms.highlightStrength > 0.001) {
@@ -805,16 +841,16 @@ final class MetalLipColorCompositor {
                     input.surfaceUV.y);
                 currentShine *= (1.0 - opticalCorner * 0.82) *
                     (1.0 - innerEdge * (isWet ?
-                        mix(0.30, 0.58, apertureClosure) :
-                        mix(0.74, 0.92, apertureClosure))) *
+                        mix(0.24, 0.54, apertureClosure) :
+                        mix(0.66, 0.88, apertureClosure))) *
                     (1.0 - toothGuard * 0.96);
             } else {
                 currentShine *=
                     (1.0 - cornerRegion * 0.82) *
                     (1.0 - innerSeamRegion *
                         (isWet ?
-                            mix(0.30, 0.58, apertureClosure) :
-                            mix(0.74, 0.92, apertureClosure))) *
+                            mix(0.24, 0.54, apertureClosure) :
+                            mix(0.66, 0.88, apertureClosure))) *
                     (1.0 - toothGuard * 0.96);
             }
         }
@@ -825,9 +861,15 @@ final class MetalLipColorCompositor {
         LipFragmentOutput output;
         output.material = float4(
             cameraAwarePigment,
-            1.0 - toothGuard * 0.98
+            transfer * (1.0 - toothGuard * 0.98)
         );
-        output.shine = isGloss ?
+        // Preserve the incident camera light before pigment tinting. Only
+        // the red channel participates in temporal reflection history.
+        float illumination = isShimmer ? smoothstep(0.004, 0.10,
+            max(baseLuminance, mediumLuminance * 0.65)) *
+            clamp(baseLuminance / max(mediumLuminance, 0.008), 0.5, 1.15) : 0.0;
+        output.shine.y = illumination;
+        output.shine.x = isGloss ?
             currentShine * saturate(input.lowerLipMembership) : currentShine;
         return output;
     }
@@ -916,7 +958,7 @@ final class MetalLipColorCompositor {
         return value ^ (value >> 16);
     }
 
-    float lip_shimmer_noise(float2 canonicalUV) {
+    float lip_uv_noise(float2 canonicalUV) {
         float2 grid = canonicalUV * float2(96.0, 48.0);
         uint2 cell = uint2(floor(grid));
         float2 fraction = fract(grid);
@@ -931,10 +973,96 @@ final class MetalLipColorCompositor {
 
     float lip_distance_to_segment(float2 point, float2 first, float2 second);
 
+    float lip_shimmer_ease(float value) {
+        float t = saturate(value);
+        return t * t * t * (10.0 + t * (6.0 * t - 15.0));
+    }
+
+    // Coverage and white core of one UV-anchored platelet. Keep in sync
+    // with LipShimmer.facet, including the small-target footprint filter.
+    float2 lip_shimmer_facet(float2 uv, float width, float2 angles,
+                             float phase, bool coarse) {
+        float columns = coarse ? 48.0 : 192.0;
+        float2 grid = uv * float2(columns, columns * 0.5);
+        int2 origin = int2(floor(grid - (coarse ? 0.0 : 0.5)));
+        float nearest = 100.0;
+        float2 offset = 0.0;
+        uint seed = 0u;
+        int span = coarse ? 1 : 2;
+        for (int y = 0; y < span; ++y) {
+            for (int x = 0; x < span; ++x) {
+                int2 cell = origin + int2(x, y);
+                uint hash = lip_shimmer_hash(as_type<uint2>(cell));
+                if (coarse && (hash & 255u) % 13u != 0u) { return float2(0.0); }
+                float2 jitter = float2(hash & 255u, hash >> 24) / 255.0 - 0.5;
+                float2 center = float2(cell) + 0.5 + jitter * (coarse ? 0.38 : 0.68);
+                float2 delta = grid - center;
+                float d2 = dot(delta, delta);
+                if (d2 < nearest) {
+                    nearest = d2;
+                    offset = delta;
+                    seed = hash;
+                }
+            }
+        }
+        float4 random = float4(seed & 255u, (seed >> 8) & 255u,
+                               (seed >> 16) & 255u, seed >> 24) / 255.0;
+        float start = float((seed * 0x9e3779b9u) >> 16) / 65536.0;
+        float cycle = phase * (12.0 + float((seed >> 13) & 7u)) + start;
+        float progress = fract(cycle) / (0.28 + 0.18 * random.z);
+        if (progress >= 1.0) { return float2(0.0); }
+        float crest = 0.40 + 0.10 * random.x;
+        float pulse = lip_shimmer_ease(min(progress / crest, (1.0 - progress) / (1.0 - crest)));
+        float peak = smoothstep(0.65, 1.0, pulse);
+
+        float rotation = random.w * 6.28318531;
+        float2 axis = float2(cos(rotation), sin(rotation));
+        float2 local = float2(dot(offset, axis), dot(offset, float2(-axis.y, axis.x)));
+        float2 radii = (coarse ? float2(0.10, 0.08) : float2(0.14, 0.11)) + random.yz * 0.08;
+        float blur = min(0.46, 0.44 * columns / width);
+        float2 footprint = sqrt(radii * radii + blur * blur);
+        float2 p = local / footprint;
+        float edge = max(max(abs(p.x), abs(p.y)), (abs(p.x) + abs(p.y)) * 0.68);
+        float shape = 1.0 - smoothstep(0.32, 1.20, edge);
+        if (shape <= 0.0) { return float2(0.0); }
+        float area = radii.x * radii.y / (footprint.x * footprint.y);
+        float relief = 0.70 + 0.30 * smoothstep(0.0, 1.0, 0.5 + p.x * 0.4 + p.y * 0.2);
+
+        float2 slope = (uv - 0.5) * float2(0.45, 0.32) + float2(0.0, 0.12);
+        float2 error = (random.yz - 0.5) * 0.95 - slope + angles * 0.70;
+        float d2 = dot(error, error);
+        float spread = (0.23 + 0.11 * random.w) * (coarse ? 0.78 : 1.0);
+        float alignment = 1.0 - lip_shimmer_ease((d2 / (spread * spread) - 0.18) / 0.82);
+        float flash = alignment * exp2(-d2 * (coarse ? 360.0 : 240.0));
+        float reflection = pulse * (0.35 + 0.78 * alignment) * (0.20 + 1.75 * peak + 1.24 * flash);
+        return float2(shape * area * relief * reflection, max(flash, peak * 0.8) * 0.5);
+    }
+
+    float4 lip_shimmer_coat(float2 uv, float2 angles, float power, float shine,
+                            float2 fine, float2 accent, float gate) {
+        float offset = dot(uv - 0.5, float2(3.8, 1.2)) + dot(angles, float2(4.2, 3.0));
+        float band = 1.5 + 1.5 * sin(offset);
+        float3 hue = mix(float3(1.0, 0.72, 0.40), float3(1.0, 0.54, 0.72),
+                         smoothstep(0.0, 1.0, band));
+        hue = mix(hue, float3(0.68, 0.60, 1.0), smoothstep(1.0, 2.0, band));
+        hue = mix(hue, float3(0.52, 0.83, 1.0), smoothstep(2.0, 3.0, band));
+        float body = power * (0.009 + 0.003 * lip_uv_noise(uv) + 0.035 * shine);
+        float3 pearl = mix(hue, float3(1.0, 0.83, 0.87), 0.20);
+        float4 layer = float4(pearl * body, body);
+        for (int i = 0; i < 2; ++i) {
+            float2 facet = i == 0 ? fine : accent;
+            float alpha = min(0.88, facet.x * power) * gate * 0.85;
+            float3 color = mix(hue, float3(1.0), facet.y);
+            layer = float4(color * alpha, alpha) + layer * (1.0 - alpha);
+        }
+        return layer;
+    }
+
     kernel void lip_apply_shine(
         texture2d<float, access::read> materialTexture [[texture(0)]],
         texture2d<float, access::read> shineTexture [[texture(1)]],
         texture2d<float, access::write> outputTexture [[texture(2)]],
+        texture2d<float, access::read> cameraLight [[texture(3)]],
         constant LipShineApplyUniforms &uniforms [[buffer(0)]],
         const device float2 *innerPoints [[buffer(1)]],
         uint2 position [[thread_position_in_grid]]) {
@@ -1012,100 +1140,52 @@ final class MetalLipColorCompositor {
         // Density changes only the pigment term, never reflection coverage.
         float3 combinedColor = combinedAlpha > 0.0001 ?
             premultipliedColor / combinedAlpha : material.rgb;
-        if (isShimmer && material.a > 0.001) {
-            // Keep pearlescence and particles above the pigment so their
-            // premultiplied light does not shrink with pigment density.
-            float2 canonicalUV = (float2(position) + 0.5) /
-                float2(outputTexture.get_width(), outputTexture.get_height());
-            float grain = lip_shimmer_noise(canonicalUV);
-            float light = smoothstep(0.025, 0.22,
-                lip_luminance(material.rgb));
-            float shapeLight = smoothstep(0.02, 0.22, reflectionCoverage);
-            light = max(light, 0.45 * shapeLight);
-            float angle = smoothstep(0.0, 0.7,
-                uniforms.viewYawRadians + uniforms.viewPitchRadians * 0.6);
-            float colourShift = saturate(0.45 + (grain - 0.5) * 0.55 +
-                0.24 * sin(uniforms.viewYawRadians * 2.2 +
-                           uniforms.viewPitchRadians * 1.3));
-            float3 pearlColour = mix(float3(1.0, 0.76, 0.68),
-                                     float3(0.79, 0.77, 1.0), colourShift);
-            float strength = (0.05 + 0.13 * shapeLight) * light *
-                (0.45 + 0.55 * grain) * (0.78 + 0.22 * angle) *
-                clamp(uniforms.shimmerIntensity, 0.0, 4.0);
-            float shimmerCoverage = saturate(strength);
-            float3 shimmerPremultiplied = pearlColour * shimmerCoverage;
-
-            float2 particleGrid = canonicalUV * float2(96.0, 48.0);
-            uint particleHash = lip_shimmer_hash(uint2(floor(particleGrid)));
-            if (particleHash % 8u == 0u) {
-                bool bright = ((particleHash >> 11) % 11u) == 0u;
-                float radius = distance(fract(particleGrid), float2(0.5));
-                float particle = 1.0 - smoothstep(
-                    bright ? 0.25 : 0.15,
-                    bright ? 0.62 : 0.70,
-                    radius
-                );
-                float reflectedLight = (0.35 + 0.65 * light) *
-                    (0.70 + 0.30 * shapeLight) * (0.85 + 0.15 * angle);
-                float particleStrength = min(
-                    particle * (bright ? 1.60 : 0.65) * reflectedLight *
-                        clamp(uniforms.shimmerIntensity / 3.0, 0.0, 1.33),
-                    0.92
-                );
-                if (uniforms.apertureOpening > 0.02 &&
-                    uniforms.innerPointCount >= 3u) {
-                    float2 pixelPoint = float2(position) + 0.5;
-                    float innerDistance = 100000.0;
-                    bool isInsideAperture = false;
-                    uint previous = uniforms.innerPointCount - 1u;
-                    for (uint index = 0u; index < uniforms.innerPointCount;
-                         ++index) {
-                        float2 first = innerPoints[previous];
-                        float2 second = innerPoints[index];
-                        innerDistance = min(innerDistance,
-                            lip_distance_to_segment(pixelPoint, first, second));
-                        if ((first.y > pixelPoint.y) !=
-                            (second.y > pixelPoint.y)) {
-                            float denominator = second.y - first.y;
-                            float intersectionX = first.x +
-                                (pixelPoint.y - first.y) *
-                                (second.x - first.x) /
-                                (abs(denominator) < 0.0001 ?
-                                    0.0001 : denominator);
-                            if (pixelPoint.x < intersectionX) {
-                                isInsideAperture = !isInsideAperture;
-                            }
+        if (isShimmer && material.a > 0.001 && uniforms.shimmerIntensity > 0.0) {
+            float width = float(outputTexture.get_width());
+            float2 uv = (float2(position) + 0.5) / float2(width, outputTexture.get_height());
+            float2 angles = float2(uniforms.viewYawRadians, uniforms.viewPitchRadians);
+            float power = cameraLight.read(position).g * min(uniforms.shimmerIntensity, 4.0) / 3.0;
+            float2 fine = lip_shimmer_facet(uv, width, angles, uniforms.shimmerPhase, false);
+            float2 accent = lip_shimmer_facet(uv, width, angles, uniforms.shimmerPhase, true);
+            float gate = 1.0;
+            if (fine.x + accent.x > 0.0 && uniforms.apertureOpening > 0.02 &&
+                uniforms.innerPointCount >= 3u) {
+                float2 pixelPoint = float2(position) + 0.5;
+                float innerDistance = 100000.0;
+                bool isInsideAperture = false;
+                uint previous = uniforms.innerPointCount - 1u;
+                for (uint index = 0u; index < uniforms.innerPointCount;
+                     ++index) {
+                    float2 first = innerPoints[previous];
+                    float2 second = innerPoints[index];
+                    innerDistance = min(innerDistance,
+                        lip_distance_to_segment(pixelPoint, first, second));
+                    if ((first.y > pixelPoint.y) !=
+                        (second.y > pixelPoint.y)) {
+                        float denominator = second.y - first.y;
+                        float intersectionX = first.x +
+                            (pixelPoint.y - first.y) *
+                            (second.x - first.x) /
+                            (abs(denominator) < 0.0001 ?
+                                0.0001 : denominator);
+                        if (pixelPoint.x < intersectionX) {
+                            isInsideAperture = !isInsideAperture;
                         }
-                        previous = index;
                     }
-                    float edgeFade = isInsideAperture ? 0.0 : smoothstep(
-                        2.0 * uniforms.particleInsetScale,
-                        6.0 * uniforms.particleInsetScale,
-                        innerDistance
-                    );
-                    float opening = smoothstep(0.02, 0.25,
-                        uniforms.apertureOpening);
-                    particleStrength *= mix(1.0, edgeFade, opening);
+                    previous = index;
                 }
-                float3 particleColour;
-                switch ((particleHash >> 16) & 3u) {
-                    case 0u: particleColour = float3(1.0, 0.86, 0.72); break;
-                    case 1u: particleColour = float3(1.0, 0.78, 0.90); break;
-                    case 2u: particleColour = float3(0.85, 0.80, 1.0); break;
-                    default: particleColour = float3(0.78, 0.92, 1.0); break;
-                }
-                if (bright) {
-                    particleColour = mix(particleColour, float3(1.0), 0.55);
-                }
-                shimmerPremultiplied = particleColour * particleStrength +
-                    shimmerPremultiplied * (1.0 - particleStrength);
-                shimmerCoverage = particleStrength +
-                    shimmerCoverage * (1.0 - particleStrength);
+                float edgeFade = isInsideAperture ? 0.0 : smoothstep(
+                    2.0 * uniforms.particleInsetScale,
+                    6.0 * uniforms.particleInsetScale,
+                    innerDistance
+                );
+                float opening = smoothstep(0.02, 0.25,
+                    uniforms.apertureOpening);
+                gate = mix(1.0, edgeFade, opening);
             }
-            float coatedAlpha = shimmerCoverage +
-                combinedAlpha * (1.0 - shimmerCoverage);
-            float3 coatedPremultiplied = shimmerPremultiplied +
-                combinedColor * combinedAlpha * (1.0 - shimmerCoverage);
+            float4 coat = lip_shimmer_coat(uv, angles, power, reflectionCoverage, fine, accent, gate);
+            float coatedAlpha = coat.a + combinedAlpha * (1.0 - coat.a);
+            float3 coatedPremultiplied = coat.rgb + premultipliedColor * (1.0 - coat.a);
             combinedColor = coatedAlpha > 0.0001 ?
                 coatedPremultiplied / coatedAlpha : material.rgb;
             combinedAlpha = coatedAlpha;
@@ -1291,9 +1371,8 @@ final class MetalLipColorCompositor {
             signedDistance
         );
         float opening = 1.0 - saturate(uniforms.apertureClosure);
-        float openAmount = smoothstep(0.05, 0.25, opening);
         // The closed inner polygon is fully covered; the fold is colour only.
-        return mix(1.0, openCoverage, openAmount);
+        return mix(1.0, openCoverage, opening);
     }
 
     float lip_inner_recess_shade(
@@ -1379,7 +1458,13 @@ final class MetalLipColorCompositor {
         // the same pigment across the exterior carrier. The two smoothstep
         // curves meet at the same coverage with zero slope, avoiding a visible
         // vector-like seam while leaving the rest of the lip untouched.
-        const float contourCoverage = 0.76;
+        float2 uv = (float2(position) + 0.5) / uniforms.textureSize;
+        float side = abs(uv.x - 0.5) * 2.0;
+        float lower = smoothstep(0.44, 0.58, uv.y);
+        float bow = (1.0 - lower) * (1.0 - smoothstep(0.0, 0.22, abs(side - 0.20)));
+        float corners = smoothstep(0.58, 0.84, side);
+        float contourCoverage = 0.76 + 0.045 * bow - 0.035 * lower - 0.07 * corners;
+        innerFeatherDistance *= 1.0 + 0.12 * lower + 0.14 * corners - 0.10 * bow;
         float innerFeatherPosition = saturate(
             (signedDistance + innerFeatherDistance) /
                 innerFeatherDistance
@@ -1672,7 +1757,7 @@ final class MetalLipColorCompositor {
             renderDescriptor.vertexFunction = vertexFunction
             renderDescriptor.fragmentFunction = fragmentFunction
             renderDescriptor.colorAttachments[0].pixelFormat = .rgba16Float
-            renderDescriptor.colorAttachments[1].pixelFormat = .r16Float
+            renderDescriptor.colorAttachments[1].pixelFormat = .rg16Float
             let renderPipeline = try device.makeRenderPipelineState(descriptor: renderDescriptor)
             let linerDescriptor = MTLRenderPipelineDescriptor()
             linerDescriptor.label = "VirtualMakeup.LinerColor"
@@ -1765,8 +1850,7 @@ final class MetalLipColorCompositor {
                      shadingDebugMode: LipShadingDebugMode,
                      lowLatency: Bool,
                      motionDelta: CGFloat,
-                     viewYawDegrees: CGFloat,
-                     viewPitchDegrees: CGFloat,
+                     shimmer: LipShimmer,
                      completionQueue: DispatchQueue,
                      completion: @escaping (LipTexture?) -> Void) {
         temporalStateLock.lock()
@@ -1824,8 +1908,7 @@ final class MetalLipColorCompositor {
                 vertices: vertices
             ), generation: generation
         ) ?? 0
-        let isCameraHighlight = finish == .gloss || finish == .oil || finish == .satin
-        let linerReferenceLuminance = linerStyle.isEnabled && isCameraHighlight ?
+        let linerReferenceLuminance = linerStyle.isEnabled && finish.usesDynamicCameraReflections ?
             (Self.referenceLipLuminance(pixelBuffer: pixelBuffer,
                                         vertices: vertices, useLinerUV: true) ?? 0) :
             referenceLipLuminance
@@ -2102,16 +2185,16 @@ final class MetalLipColorCompositor {
         shineApplyEncoder.setTexture(targets.color, index: 0)
         shineApplyEncoder.setTexture(targets.gatedShine, index: 1)
         shineApplyEncoder.setTexture(targets.shadedColor, index: 2)
+        shineApplyEncoder.setTexture(targets.currentShine, index: 3)
         var shineUniforms = ShineApplyUniforms(
             finish: Float(
                 shadingDebugMode == .capturedShape && finish == .shimmer ?
                     LipFinish.satin.rawValue : finish.rawValue
             ),
-            viewYawRadians: viewYawDegrees.isFinite ?
-                Float(min(max(viewYawDegrees, 0), 65) * .pi / 180) : 0,
-            viewPitchRadians: viewPitchDegrees.isFinite ?
-                Float(min(max(viewPitchDegrees, 0), 65) * .pi / 180) : 0,
+            viewYawRadians: shimmer.angles.x,
+            viewPitchRadians: shimmer.angles.y,
             shimmerIntensity: materialProfile.shimmerIntensity,
+            shimmerPhase: shimmer.phase,
             innerPointCount: UInt32(innerDistancePoints.count),
             apertureOpening: Float(contour.innerApertureVisibility),
             particleInsetScale: Float(pixelHeight) /
@@ -2504,8 +2587,7 @@ final class MetalLipColorCompositor {
             for: imageSize,
             in: viewportSize
         ).inverted()
-        let isCameraHighlight = finish == .gloss || finish == .oil || finish == .satin
-        let inverseImageTransform = isCameraHighlight ?
+        let inverseImageTransform = finish.usesDynamicCameraReflections ?
             imageToViewportTransform.inverted() : legacyInverse
         let expandedOuterScreenPoints: [Int: CGPoint]
         let expandedOuterUVPoints = LipOuterBoundary.expandedUVPoints(
@@ -2581,7 +2663,8 @@ final class MetalLipColorCompositor {
                                    surface.thickness, Float(max(contour.pose?.width ?? 1, 1))),
                     surfaceUV: SIMD2(surface.arc, surface.across),
                     lowerLipMembership: max(0,
-                        CanonicalLipGeometry.expectedSurfaceSide(for: index))
+                        CanonicalLipGeometry.expectedSurfaceSide(for: index)),
+                    innerMembership: CanonicalLipGeometry.isInnerLipIndex(index) ? 1 : 0
                 )
             )
         }
@@ -2786,7 +2869,7 @@ final class MetalLipColorCompositor {
                 usage: [.renderTarget]
               ),
               let currentShine = makeTexture(
-                pixelFormat: .r16Float,
+                pixelFormat: .rg16Float,
                 usage: [.renderTarget, .shaderRead]
               ),
               let stabilizedShine = makeTexture(

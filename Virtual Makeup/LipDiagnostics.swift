@@ -11,6 +11,7 @@ enum LipDebugLog {
                           interval: CFTimeInterval = 0.5,
                           _ message: @autoclosure () -> String) {
 
+#if DEBUG
         let now = CACurrentMediaTime()
         lock.lock()
         if let last = lastLoggedAt[key], now - last < interval {
@@ -20,6 +21,7 @@ enum LipDebugLog {
         lastLoggedAt[key] = now
         lock.unlock()
         print(message())
+#endif
 
     }
 }
@@ -141,7 +143,7 @@ final class FPSMeter {
     }
 
     func tick(workMilliseconds: Double? = nil) {
-
+#if DEBUG
         let now = CACurrentMediaTime()
         lock.lock()
         frameCount += 1
@@ -169,13 +171,34 @@ final class FPSMeter {
         } else {
             print(String(format: "fps_meter %@ fps=%.1f", name, fps))
         }
-
+#endif
     }
 }
 
 // Compact operational telemetry is intentionally available in Release builds.
 final class LipPerformanceDiagnostics {
+    enum TextureOutcome: String {
+        case installed, skippedBeforeRender, renderFailure, tracking, context
+        case expired, motion, style, superseded, olderCapture, aperture
+    }
+
+    private struct Window {
+        var captureGap: TimeInterval = 0
+        var receiptGap: TimeInterval = 0
+        var renderGap: TimeInterval = 0
+        var resultGap: TimeInterval = 0
+        var receiptAgeSum: TimeInterval = 0
+        var receiptAgeMax: TimeInterval = 0
+        var acceptAgeSum: TimeInterval = 0
+        var accepted = 0
+        var mainWait: TimeInterval = 0
+        var sessionWait: TimeInterval = 0
+        var textures: [TextureOutcome: Int] = [:]
+    }
+
     private struct Snapshot {
+        let window: Window
+        let cameraFrames: Int
         let reason: String
         let timestamp: Date
         let lowPowerMode: Bool
@@ -210,6 +233,9 @@ final class LipPerformanceDiagnostics {
     }()
     private var observers: [NSObjectProtocol] = []
     private var reportTimer: DispatchSourceTimer?
+    private var window = Window()
+    private var mainProbe: TimeInterval?
+    private var sessionProbe: TimeInterval?
     private var isRunning = false
     private var windowStartedAt = CACurrentMediaTime()
     private var cameraFrames = 0
@@ -228,10 +254,13 @@ final class LipPerformanceDiagnostics {
     private var contourMisses = 0
     private var consecutiveContourMisses = 0
 
-    func start(requestedCameraFPS: Int, requestedRenderFPS: Int,
+    func start(sessionQueue: DispatchQueue, requestedCameraFPS: Int, requestedRenderFPS: Int,
                minimumLandmarkSubmitInterval: CFTimeInterval) {
         lock.lock()
         isRunning = true
+        window = Window()
+        mainProbe = nil
+        sessionProbe = nil
         windowStartedAt = CACurrentMediaTime()
         cameraFrames = 0
         renderFrames = 0
@@ -276,9 +305,9 @@ final class LipPerformanceDiagnostics {
         lock.lock()
         if reportTimer == nil {
             let timer = DispatchSource.makeTimerSource(queue: logQueue)
-            timer.schedule(deadline: .now() + 5, repeating: 5)
+            timer.schedule(deadline: .now() + 0.5, repeating: 0.5, leeway: .milliseconds(50))
             timer.setEventHandler { [weak self] in
-                self?.report(reason: "periodic", resetWindow: true)
+                self?.probeQueues(sessionQueue)
             }
             reportTimer = timer
             timer.resume()
@@ -302,13 +331,58 @@ final class LipPerformanceDiagnostics {
         }
     }
 
-    func recordCameraFrame(timestamp: TimeInterval) {
+    // At most one outstanding probe per queue, even during a long UI stall.
+    private func probeQueues(_ sessionQueue: DispatchQueue) {
+        let now = CACurrentMediaTime()
+        lock.lock()
+        guard isRunning else { lock.unlock(); return }
+        let checkMain = mainProbe == nil
+        let checkSession = sessionProbe == nil
+        if checkMain { mainProbe = now }
+        if checkSession { sessionProbe = now }
+        let shouldReport = now - windowStartedAt >= 4.95
+        lock.unlock()
+        if checkMain {
+            DispatchQueue.main.async { [weak self] in self?.finishProbe(now, main: true) }
+        }
+        if checkSession {
+            sessionQueue.async { [weak self] in self?.finishProbe(now, main: false) }
+        }
+        if shouldReport { report(reason: "periodic", resetWindow: true) }
+    }
+
+    private func finishProbe(_ started: TimeInterval, main: Bool) {
+        let elapsed = CACurrentMediaTime() - started
+        lock.lock()
+        defer { lock.unlock() }
+        guard isRunning else { return }
+        if main, mainProbe == started {
+            window.mainWait = max(window.mainWait, elapsed)
+            mainProbe = nil
+        } else if !main, sessionProbe == started {
+            window.sessionWait = max(window.sessionWait, elapsed)
+            sessionProbe = nil
+        }
+    }
+
+    func recordTexture(_ outcome: TextureOutcome) {
+        lock.lock()
+        if isRunning { window.textures[outcome, default: 0] += 1 }
+        lock.unlock()
+    }
+
+    func recordCameraFrame(timestamp: TimeInterval, receivedAt: TimeInterval) {
         lock.lock()
         if isRunning, timestamp.isFinite,
            lastCameraFrameTimestamp.map({ timestamp > $0 + 0.0005 }) ?? true {
             cameraFrames += 1
+            let age = max(0, receivedAt - timestamp)
+            window.receiptAgeSum += age
+            window.receiptAgeMax = max(window.receiptAgeMax, age)
+            window.captureGap = max(window.captureGap, timestamp - (lastCameraFrameTimestamp ?? timestamp))
+            window.receiptGap = max(window.receiptGap, receivedAt - (lastCameraFrameAt ?? receivedAt))
             lastCameraFrameTimestamp = timestamp
-            lastCameraFrameAt = CACurrentMediaTime()
+            lastCameraFrameAt = receivedAt
         }
         lock.unlock()
     }
@@ -317,7 +391,9 @@ final class LipPerformanceDiagnostics {
         lock.lock()
         if isRunning {
             renderFrames += 1
-            lastRenderFrameAt = CACurrentMediaTime()
+            let now = CACurrentMediaTime()
+            window.renderGap = max(window.renderGap, now - (lastRenderFrameAt ?? now))
+            lastRenderFrameAt = now
         }
         lock.unlock()
     }
@@ -326,7 +402,9 @@ final class LipPerformanceDiagnostics {
         lock.lock()
         if isRunning {
             mediaPipeResults += 1
-            lastMediaPipeResultAt = CACurrentMediaTime()
+            let now = CACurrentMediaTime()
+            window.resultGap = max(window.resultGap, now - (lastMediaPipeResultAt ?? now))
+            lastMediaPipeResultAt = now
         }
         lock.unlock()
     }
@@ -361,6 +439,8 @@ final class LipPerformanceDiagnostics {
     func recordContourAccepted(capturedAt: CFTimeInterval) {
         lock.lock()
         if isRunning {
+            window.acceptAgeSum += max(0, CACurrentMediaTime() - capturedAt)
+            window.accepted += 1
             latestContourCaptureTime = capturedAt
             consecutiveContourMisses = 0
         }
@@ -380,7 +460,10 @@ final class LipPerformanceDiagnostics {
                                 resetWindow: Bool) -> Snapshot {
         let duration = max(now - windowStartedAt, 0.001)
         let age = latestContourCaptureTime.map { max(now - $0, 0) }
+        window.mainWait = max(window.mainWait, now - (mainProbe ?? now))
+        window.sessionWait = max(window.sessionWait, now - (sessionProbe ?? now))
         let snapshot = Snapshot(
+            window: window, cameraFrames: cameraFrames,
             reason: reason,
             timestamp: Date(),
             lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
@@ -401,6 +484,7 @@ final class LipPerformanceDiagnostics {
             consecutiveContourMisses: consecutiveContourMisses
         )
         if resetWindow {
+            window = Window()
             windowStartedAt = now
             cameraFrames = 0
             renderFrames = 0
@@ -445,7 +529,15 @@ final class LipPerformanceDiagnostics {
                 snapshot.landmarkSkips, snapshot.resultRejects,
                 snapshot.contourMisses, snapshot.consecutiveContourMisses
             )
-            logger.info("\(line, privacy: .public)")
+            let w = snapshot.window
+            let textures = w.textures.map { "\($0.key.rawValue)=\($0.value)" }.sorted().joined(separator: ",")
+            let timing = String(
+                format: " receiptAvgMs=%.1f receiptMaxMs=%.1f acceptAvgMs=%.1f captureGapMs=%.1f deliveryGapMs=%.1f renderGapMs=%.1f resultGapMs=%.1f mainWaitMs=%.1f sessionWaitMs=%.1f textures=[%@]",
+                w.receiptAgeSum * 1000 / Double(max(snapshot.cameraFrames, 1)),
+                w.receiptAgeMax * 1000, w.acceptAgeSum * 1000 / Double(max(w.accepted, 1)),
+                w.captureGap * 1000, w.receiptGap * 1000, w.renderGap * 1000,
+                w.resultGap * 1000, w.mainWait * 1000, w.sessionWait * 1000, textures)
+            logger.info("\(line, privacy: .public)\(timing, privacy: .public)")
         }
     }
 }

@@ -188,22 +188,10 @@ struct LipContour {
     }
 
     var innerOpeningRatio: CGFloat {
-        guard let pose,
-              inner.count >= 4 else {
-            return 1
-        }
-        let cosine = cos(pose.angle)
-        let sine = sin(pose.angle)
-        let localYValues = inner.map { innerPoint -> CGFloat in
-            let dx = innerPoint.x - pose.center.x
-            let dy = innerPoint.y - pose.center.y
-            return -dx * sine + dy * cosine
-        }
-        guard let minimumY = localYValues.min(),
-              let maximumY = localYValues.max() else {
-            return 1
-        }
-        return max(maximumY - minimumY, 0) / max(pose.width, 1)
+        guard let pose else { return 1 }
+        return LipMouthClosure.pairedOpening(
+            inner: inner, width: pose.width, angle: pose.angle
+        ) ?? 1
     }
 
     var effectiveInnerOpeningRatio: CGFloat {
@@ -211,15 +199,7 @@ struct LipContour {
     }
 
     var innerApertureVisibility: CGFloat {
-        // ARKit explicitly vetoes this value when the mouth is confidently
-        // closed. Once that veto is lifted, reveal the MediaPipe aperture
-        // early so a newly visible tooth surface is never covered by a stale
-        // closed-mouth lipstick mask.
-        let openingPosition = min(
-            max((effectiveInnerOpeningRatio - 0.018) / (0.055 - 0.018), 0),
-            1
-        )
-        return openingPosition * openingPosition * (3 - 2 * openingPosition)
+        LipMouthClosure.visibility(opening: effectiveInnerOpeningRatio)
     }
 
     func isUsable(in viewportSize: CGSize) -> Bool {

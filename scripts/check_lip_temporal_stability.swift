@@ -94,12 +94,15 @@ private enum ContourRegression {
                 motion: motion, stability: stability, fastShapeChange: false,
                 elapsed: elapsed
             )
-            filtered = current.enumerated().map { index, point in
+            let targets = LipTemporalStability.supportedTargets(
+                previous: filtered, current: current, motion: motion, stability: stability)
+            filtered = targets.enumerated().map { index, point in
                 LipTemporalStability.filteredPoint(
                     previous: filtered[index], current: point,
                     alpha: alphas[index],
-                    deadZone: 0.288 * stability *
-                        (1 - (motion?.pointActivity[index] ?? 0)),
+                    deadZone: LipTemporalStability.pointDeadZone(
+                        motion: motion, index: index,
+                        idle: LipTemporalStability.idleDeadZone(width: 80, stability: stability)),
                     maximumCorrection: motion?.correctionLimits[index] ?? .greatestFiniteMagnitude
                 )
             }
@@ -272,7 +275,7 @@ private enum ContourRegression {
     static func run() {
         checkMotionEvidence()
         let base = shape()
-        for frequency in [15, 30, 60] {
+        for frequency in [10, 15, 30, 60] {
             checkNoisySpikes(frequency: frequency)
             let elapsed = 1.0 / Double(frequency)
             var generator = Generator()
@@ -320,7 +323,7 @@ private enum ContourRegression {
                 }
                 print(String(format: "contour spike %dHz input=%.1f oldPeak=%.3f newPeak=%.3f px",
                     frequency, Double(spike), Double(oldPeak), Double(newPeak)))
-                precondition(newPeak < 0.7 && newPeak < oldPeak * 0.5)
+                precondition(newPeak <= 0.20 && newPeak < oldPeak * 0.5)
             }
 
             for expression in ["opening", "smile"] {
@@ -421,6 +424,43 @@ private enum LandmarkPacingRegression {
     static func run() {
         let fairInterval = LandmarkSubmitPacing.fairLowMotionInterval
         precondition(abs(fairInterval - 0.030) < 0.000_001)
+        // Movement begins on a frame the idle gate would have skipped.
+        // A short pause between expressions must not switch cadence twice.
+        var hold = LandmarkSubmitPacing.MotionHold()
+        var lastCapture: TimeInterval?
+        var acceptedFrames: [Int] = []
+        for frame in 0...13 {
+            let time = 10 + Double(frame) / 30
+            let moving = hold.update(capturedAt: time, motion: frame == 6 ? 0.060 : 0.003,
+                                     expression: frame == 3 ? 0.025 : 0.002)
+            let interval = LandmarkSubmitPacing.interval(thermal: .serious, moving: moving)
+            if LandmarkSubmitPacing.permits(capturedAt: time, after: lastCapture,
+                                            minimumInterval: interval) {
+                acceptedFrames.append(frame)
+                lastCapture = time
+            }
+        }
+        precondition(acceptedFrames == [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12])
+        func submittedFrames(_ interval: TimeInterval) -> Int {
+            var last: TimeInterval?
+            var submitted = 0
+            for frame in 0..<300 {
+                let timestamp = 100 + Double(frame) / 30 + (frame.isMultiple(of: 2) ? 0.0006 : -0.0006)
+                if LandmarkSubmitPacing.permits(capturedAt: timestamp, after: last,
+                                               minimumInterval: interval) {
+                    last = timestamp
+                    submitted += 1
+                }
+            }
+            return submitted
+        }
+        let seriousMoving = submittedFrames(LandmarkSubmitPacing.interval(thermal: .serious, moving: true))
+        let seriousIdle = submittedFrames(LandmarkSubmitPacing.interval(thermal: .serious, moving: false))
+        let criticalMoving = submittedFrames(LandmarkSubmitPacing.interval(thermal: .critical, moving: true))
+        let criticalIdle = submittedFrames(LandmarkSubmitPacing.interval(thermal: .critical, moving: false))
+        precondition(seriousMoving == 300 && seriousIdle == 150)
+        precondition(criticalMoving == 150 && criticalIdle == 100)
+        print("30 Hz capture over ten seconds: serious moving/idle=300/150, critical=150/100")
         let callbackJitter = [0.007, 0.001, 0.006, 0.001]
         let frameCount = 300 // Ten seconds of camera capture at 30 FPS.
         let detectorDuration = 0.012
@@ -495,6 +535,18 @@ struct LipTemporalCheck {
         LandmarkPacingRegression.run()
         ContourRegression.run()
         let width: CGFloat = 80
+        var offset = CGVector.zero
+        for sign: CGFloat in [1, -1, 1, -1] {
+            let delta = CGVector(dx: sign * 0.20, dy: 0)
+            guard let next = LipTemporalStability.idleTranslation(
+                delta: delta, previousOffset: offset, width: width, elapsed: 1.0 / 30
+            ) else { preconditionFailure("Small head jitter enabled prediction") }
+            precondition(abs(delta.dx + next.dx - offset.dx) < 0.10)
+            offset = next
+        }
+        precondition(LipTemporalStability.idleTranslation(
+            delta: CGVector(dx: 2, dy: 0), previousOffset: offset,
+            width: width, elapsed: 1.0 / 30) == nil)
         let previous: CGFloat = 2
         let stopped = LipTemporalStability.rigidLead(
             requested: .zero, previous: CGVector(dx: previous, dy: 0), mouthWidth: width

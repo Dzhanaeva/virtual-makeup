@@ -22,7 +22,7 @@ enum LipInnerBoundaryLayout {
         )
         // A closed mouth has no transparent hole, regardless of how wide the
         // detector's inner polygon is. Its fold is represented by colour.
-        let amount = smoothStep((opening - 0.05) / 0.20)
+        let amount = min(max(opening, 0), 1)
         return 1 + (openCoverage - 1) * amount
     }
 
@@ -43,6 +43,16 @@ enum LipInnerBoundaryLayout {
         return 1 - darkening * depth
     }
 
+    static func toothGuard(center: Float, support: Float, opening: Float) -> Float {
+        center * Float(smoothStep(CGFloat((support - 0.65) / 1.60))) *
+            Float(smoothStep(CGFloat((opening - 0.05) / 0.37)))
+    }
+
+    static func pigmentTransfer(grain: Float, relief: Float, matte: Bool) -> Float {
+        let variation = (grain - 0.5) * 0.036 + min(max(relief, -0.5), 0.5) * 0.044
+        return 0.989 + variation * (matte ? 1 : 0.55)
+    }
+
     private static func smoothStep(_ value: CGFloat) -> CGFloat {
         let t = min(max(value, 0), 1)
         return t * t * (3 - 2 * t)
@@ -50,6 +60,48 @@ enum LipInnerBoundaryLayout {
 }
 
 enum LipMouthClosure {
+    // The central five pairs span the same horizontal stations on opposite
+    // arcs. A curved smile can have a large bounding box but almost no gap.
+    static func pairedOpening(inner: [CGPoint], width: CGFloat, angle: CGFloat) -> CGFloat? {
+        guard inner.count == 20, width.isFinite, width > 1, angle.isFinite else { return nil }
+        let cosine = cos(angle)
+        let sine = sin(angle)
+        var gaps = [CGFloat]()
+        for index in 3...7 {
+            let lower = inner[index]
+            let upper = inner[20 - index]
+            let gap = abs((lower.y - upper.y) * cosine - (lower.x - upper.x) * sine)
+            guard gap.isFinite else { return nil }
+            gaps.append(gap / width)
+        }
+        gaps.sort()
+        return (gaps[1] + gaps[2] + gaps[3]) / 3
+    }
+
+    static func filteredOpening(detected: CGFloat, arOpening: CGFloat, closed: Bool,
+                                previous: CGFloat?, elapsed: TimeInterval) -> CGFloat {
+        guard !closed else { return 0 }
+        // AR evidence can advance the cutout, but cannot open it across a
+        // visibly sealed fold. Release immediately on an unambiguous change.
+        let target = max(detected, min(arOpening * 0.85, detected + 0.010))
+        guard let previous, elapsed > 0, elapsed < 0.15,
+              target < 0.055, abs(target - previous) < 0.035 else { return target }
+        let response = 1 - exp(-elapsed / (target > previous ? 0.020 : 0.032))
+        return previous + (target - previous) * CGFloat(response)
+    }
+
+    static func visibility(opening: CGFloat) -> CGFloat {
+        let t = min(max((opening - 0.010) / 0.035, 0), 1)
+        return t * t * (3 - 2 * t)
+    }
+
+    static func shouldHoldPair(mismatchSince: TimeInterval?, now: TimeInterval,
+                               shapeTime: TimeInterval?, latestTime: TimeInterval?) -> Bool {
+        guard let mismatchSince, let shapeTime, let latestTime else { return false }
+        return (0...0.045).contains(now - mismatchSince) &&
+            (0...0.100).contains(latestTime - shapeTime)
+    }
+
     static func isClosed(arOpening: CGFloat, jawOpen: CGFloat, smile: CGFloat,
                          detectedOpening: CGFloat?, wasClosed: Bool?) -> Bool {
         guard arOpening.isFinite, jawOpen.isFinite, smile.isFinite,

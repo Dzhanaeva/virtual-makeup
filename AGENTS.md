@@ -35,11 +35,19 @@ Current core technologies:
 - `Virtual Makeup/ContentView.swift`: top-level UI, face detection status, explicit lipstick
   and blush product/shade catalogues, and the temporary lip liner catalogue. Blush products
   own their shade IDs, finish, and density instead of being generated from finish/density pairs.
-- `Virtual Makeup/FaceTrackingView.swift`: thin SwiftUI/`ARSCNView` bridge.
+- `Virtual Makeup/FaceTrackingView.swift`: SwiftUI/`ARSCNView` bridge. Requests
+  30 FPS rendering and assigns ARSession callbacks to a dedicated serial queue.
 - `Virtual Makeup/FaceTrackingCoordinator.swift`: ARKit and MediaPipe callback orchestration,
-  tracking state, smoothing, prediction, and render request scheduling. Gloss, oil, and satin
+  tracking state, smoothing, prediction, and render request scheduling. Gloss, oil, satin, and shimmer
   can refresh camera reflections from newer AR frames between accepted landmark contours;
   `textureQueue` prepares the frame and coalesces pending reflection requests.
+  On Metal, reserve submitted frames for the matching contour texture. Allow
+  intermediate reflections on rate-limited frames under nominal or fair thermal
+  conditions. Check freshness both before compositing and at installation.
+  During a material change in mouth opening, the screen renderer can transport
+  the shape paired with the installed texture for up to 45 ms. The two shapes
+  must be within 100 ms of one another. Keep shape and camera capture times
+  separate for reflection refreshes. The paired snapshot contains no camera buffer.
 - `Virtual Makeup/LipstickTypes.swift`: product metadata, lipstick material profiles, and the
   independent wax-pencil profile and immutable sRGB liner style snapshot.
 - `Virtual Makeup/LipModels.swift` and `CanonicalLipGeometry.swift`: lip/face geometry data,
@@ -49,15 +57,31 @@ Current core technologies:
   reacquisition consensus, rigid display lead, camera-plane inverse projection math, and
   capture-timestamp pacing for landmark submission. It also composes the oriented
   source-image-to-viewport mapping used by camera-driven lip reflections.
+  The idle filter damps small rigid translations and neighbouring residuals
+  within each arc. Confirmed expression motion removes the point dead zone.
+  Limit unsupported point corrections to one 30 Hz step per observation.
+  Coherent and confirmed motion retains the actual elapsed time.
+- `Virtual Makeup/LipEdgeRefinement.swift`: a bounded search for luminance
+  and chroma gradients in the oriented MediaPipe BGRA input. Neighbour-supported
+  offsets refine screen-space smoothing targets only. Keep the unmodified
+  observations for motion assessment, reliability checks and reacquisition.
 - `Virtual Makeup/LipDiagnostics.swift`: throttled debug output and Release-available
   performance logging for power/thermal state, frame rates, and contour health.
+  Five-second summaries include capture, delivery, render and result gaps,
+  frame ages, main and ARSession queue waits, and texture outcomes.
   It also samples the camera-derived lip reflection at most 10 times per second
   and prints a one-second summary of bright-region movement in ordinary builds.
 - `Virtual Makeup/LipInnerBoundary.swift`: shared inner lip coverage and recessed-colour
   profile, including a full closed-mouth fill, the open-mouth cutout, and
-  hysteretic ARKit mouth-closure classification.
+  hysteretic ARKit mouth-closure classification. Five central inner pairs
+  supply a trimmed gap measurement. Apply the smoothed visibility curve once.
+  A flat, closed seam is valid when the surrounding surface passes topology checks.
+  The tooth guard requires a bright cluster inside the aperture. Camera relief
+  and fixed UV grain modulate pigment transfer independently of reflection coverage.
 - `Virtual Makeup/LipTextureMath.swift`: liner pressure, asymmetric feathering and
   wax transfer, plus deterministic UV noise shared with the CPU shimmer layer.
+- `Virtual Makeup/LipShimmer.swift`: signed face-local camera angles, bounded
+  capture-time phase and CPU reference for the Metal shimmer coat.
 - `Virtual Makeup/LipMeshRenderer.swift`, `LipTextureRenderer.swift`, and
   `MetalLipColorCompositor.swift`: SceneKit geometry, camera-aware lipstick and liner colour,
   and the independent soft lip liner mask. Both colour layers sample the same captured camera
@@ -79,16 +103,14 @@ Current core technologies:
   pigment layer. Gloss retains its lower-lip reflection gate, with white
   reflection coverage independent of pigment density. SceneKit intensity scales
   the result.
-  The shimmer finish uses the wet camera-reflection response with continuous
-  pearlescent micro-grain and fixed, tiny two-strength reflections in canonical
-  UV space. Most particles are soft; a small fraction have a sharper bright
-  core. Their colour and intensity respond to captured light, reflection
-  geometry, and source-frame viewing angle on both Metal and CPU paths. Pearl
-  and particle coverage are optical layers over the pigment; their strength
-  does not scale with pigment density. The common lip and mouth mask still gates
-  the result.
-  Tune its visible strength through `LipMaterialProfile.shimmerIntensity`; both
-  compositors consume that same product value.
+  Shimmer overlays the wet finish with a faint pearl coat, fine platelets
+  and sparse larger glints. Positions and orientations stay fixed in canonical
+  UV space. Signed view angles drive the colour band and facet alignment.
+  Independent smooth pulses use integer cycles per 120 seconds of AR capture
+  time. The current-shine RG16Float target stores raw reflection in red and
+  camera illumination before tinting in green. Only red enters shine history.
+  Both compositors filter subpixel facets and apply
+  `LipMaterialProfile.shimmerIntensity` independently of pigment density.
   The Metal compositor applies one analytic outer alpha
   curve, then a bounded outer-only blur that cannot raise its coverage or refill the mouth.
   Shimmer particles use a separate inner-mouth gate: when the mouth opens, their
@@ -171,8 +193,24 @@ xcrun swiftc -module-cache-path /tmp/virtual-makeup-swift-cache "Virtual Makeup/
 /tmp/virtual-makeup-inner-boundary-check
 ```
 
-It checks the CPU profile across mouth openings and lip thicknesses, and compares it with
-the production Metal functions across texture scales when a Metal GPU is available.
+It checks paired openings, the bounded shape hold, coverage, tooth rejection and
+pigment transfer. With a Metal GPU it also builds both material pipelines and
+compares the CPU and shader functions across texture scales.
+
+For local camera edge refinement with synthetic BGRA images, run
+
+```sh
+xcrun swiftc -module-cache-path /tmp/virtual-makeup-swift-cache "Virtual Makeup/LipTemporalStability.swift" "Virtual Makeup/LipEdgeRefinement.swift" scripts/check_lip_edge_refinement.swift -o /tmp/virtual-makeup-edge-check
+/tmp/virtual-makeup-edge-check
+```
+
+For shimmer timing, directional response, aperture gating and CPU/Metal parity
+across the four texture sizes, run
+
+```sh
+xcrun swiftc -O -module-cache-path /tmp/virtual-makeup-swift-cache "Virtual Makeup/LipTextureMath.swift" "Virtual Makeup/LipShimmer.swift" scripts/check_lip_shimmer.swift -o /tmp/virtual-makeup-shimmer-check
+/tmp/virtual-makeup-shimmer-check
+```
 
 For liner pressure, feathering, corner and mouth fades, and UV-stable wax grain:
 
@@ -193,7 +231,8 @@ activity and filter response at 15/30/60 Hz, and measures synthetic yaw/pitch pa
 It also compares the previous global contour filter with the current point filter on seeded
 noise, 3-6 pixel spikes, mouth opening, smile, and recovery after a pause. The scenarios,
 measurements, and parameter rationale are in `scripts/lip_temporal_stability_validation.md`.
-It checks fair-state landmark pacing against a 30 FPS camera with irregular callback delivery,
+It checks contour response down to 10 Hz and landmark pacing under fair,
+serious and critical thermal conditions against a simulated 30 FPS camera,
 plus source-image mapping through rotation, mirroring, crop, and neighbor offsets.
 Real camera alignment and display-image latency still require on-device capture.
 
@@ -258,12 +297,15 @@ python3 ml-training/scripts/smoke_test.py
 - Keep MediaPipe live stream timestamps monotonic and avoid overlapping landmark detection work.
 - Pace new landmark submissions by ARFrame capture timestamps; when a detector is busy or a
   frame is rate-limited, retain only the newest pending frame.
+  Hold the faster cadence for 135 ms after pose or expression movement.
+  With 30 FPS input, serious thermal state targets 30 Hz during movement and
+  15 Hz at rest. Critical state targets 15 Hz and 10 Hz respectively.
 - Prune pending frame state so delayed MediaPipe callbacks cannot grow memory usage unbounded.
 - Validate landmark counts, transforms, viewport size, lip bounds, and finite numeric values before
   rendering.
 - Keep coordinate transforms explicit: captured image space, viewport space, normalized landmark
   space, UV space, AR face local space, and SceneKit space should not be mixed implicitly.
-- For camera-driven gloss, oil, and satin, transport the accepted contour into the sampled AR
+- For camera-driven gloss, oil, satin, and shimmer, transport the accepted contour into the sampled AR
   frame, keep its source-image-to-viewport transform with the texture request, and accept only
   newer capture times in the same tracking epoch. Do not derive reflection movement from UV time.
 - Do not regenerate high-cost textures more often than necessary. Preserve low-latency throttling

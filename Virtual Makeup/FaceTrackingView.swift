@@ -34,10 +34,11 @@ struct FaceTrackingView: UIViewRepresentable {
     func makeUIView(context: Context) -> ARSCNView {
         let view = ViewportTrackingARSCNView(frame: .zero)
         view.delegate = context.coordinator
+        view.session.delegateQueue = context.coordinator.sessionQueue
         view.session.delegate = context.coordinator
         view.automaticallyUpdatesLighting = false
         view.rendersContinuously = true
-        view.preferredFramesPerSecond = 60
+        view.preferredFramesPerSecond = 30
         view.backgroundColor = .black
         view.scene = SCNScene()
         view.onLayout = { [weak coordinator = context.coordinator] size, scale, orientation in

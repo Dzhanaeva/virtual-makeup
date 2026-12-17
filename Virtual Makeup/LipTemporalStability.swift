@@ -28,6 +28,31 @@ enum LipCameraFrameMapping {
 enum LandmarkSubmitPacing {
     static let fairLowMotionInterval: TimeInterval = 0.030
 
+    // At 30 Hz a 34 ms cutoff drops every other frame. Leave room for
+    // timestamp jitter and use intentional two/three-frame thermal limits.
+    static func interval(thermal: ProcessInfo.ThermalState, moving: Bool) -> TimeInterval {
+        switch thermal {
+        case .nominal: return moving ? 0.016 : 0.025
+        case .fair: return moving ? 0.022 : fairLowMotionInterval
+        case .serious: return moving ? 0.030 : 0.050
+        case .critical: return moving ? 0.063 : 0.095
+        @unknown default: return moving ? 0.030 : 0.050
+        }
+    }
+
+    struct MotionHold {
+        private var lastMotionTime: TimeInterval?
+
+        mutating func update(capturedAt time: TimeInterval, motion: CGFloat,
+                             expression: CGFloat) -> Bool {
+            if motion > 0.055 || expression > 0.018 {
+                lastMotionTime = time
+            }
+            guard let lastMotionTime else { return false }
+            return (0...0.135).contains(time - lastMotionTime)
+        }
+    }
+
     static func permits(capturedAt: TimeInterval,
                         after lastSubmittedCaptureTime: TimeInterval?,
                         minimumInterval: TimeInterval) -> Bool {
@@ -319,10 +344,13 @@ enum LipTemporalStability {
                     (fastShapeChange ? 0.52 : 0.42)
             } else {
                 nominalAlpha = 0.18 + localActivity * 0.12 +
-                    (1 - stability) * 0.04
+                    (1 - stability) * 0.04 - 0.085 * stability
             }
-            return response(nominalAlpha: min(nominalAlpha, 0.96),
-                            elapsed: elapsed)
+            // A longer gap is not evidence that an unsupported jump is real.
+            // Keep elapsed-time catch-up for coherent expression changes.
+            let supported = motion?.confirmed[index] == true || motion?.coherent[index] == true
+            let interval = supported ? elapsed : min(elapsed, 1.0 / 30.0)
+            return response(nominalAlpha: min(nominalAlpha, 0.96), elapsed: interval)
         }
     }
 
@@ -332,6 +360,52 @@ enum LipTemporalStability {
         let gain = response(nominalAlpha: target < previous ? 0.82 : 0.30,
                             elapsed: elapsed)
         return min(max(previous + (target - previous) * gain, 0), 1)
+    }
+
+    static func idleDeadZone(width: CGFloat, stability: CGFloat) -> CGFloat {
+        min(max(width * 0.0045, 0.30), 0.95) * stability
+    }
+
+    static func pointDeadZone(motion: ContourMotion?, index: Int, idle: CGFloat) -> CGFloat {
+        guard motion?.confirmed[index] != true else { return 0 }
+        return idle * (1 - (motion?.pointActivity[index] ?? 0))
+    }
+
+    // Average only small changes relative to the pose-aligned previous shape.
+    // Smoothing the positions themselves would flatten the bow and corners.
+    static func supportedTargets(previous: [CGPoint], current: [CGPoint],
+                                 motion: ContourMotion?, stability: CGFloat) -> [CGPoint] {
+        guard previous.count == 80, current.count == 80, let motion,
+              stability > 0 else { return current }
+        var result = current
+        for i in 1..<79 where i % 10 != 0 {
+            let left = i % 20 == 11 ? i - 11 : i - 1
+            let right = i % 20 == 19 ? i - 9 : i + 1
+            guard !motion.coherent[i], !motion.confirmed[i],
+                  !motion.outliers[left], !motion.outliers[right] else { continue }
+            let weight = 0.22 * stability
+            for neighbor in [left, right] {
+                let dx = (current[neighbor].x - previous[neighbor].x) -
+                    (current[i].x - previous[i].x)
+                let dy = (current[neighbor].y - previous[neighbor].y) -
+                    (current[i].y - previous[i].y)
+                let limit = weight / max(1, hypot(dx, dy) / 1.6)
+                result[i].x += dx * limit
+                result[i].y += dy * limit
+            }
+        }
+        return result
+    }
+
+    static func idleTranslation(delta: CGVector, previousOffset: CGVector,
+                                width: CGFloat, elapsed: TimeInterval) -> CGVector? {
+        let radius = min(max(width * 0.004, 0.24), 0.60)
+        guard hypot(delta.dx, delta.dy) <= radius else { return nil }
+        let dx = previousOffset.dx - delta.dx
+        let dy = previousOffset.dy - delta.dy
+        let retained = 1 - response(nominalAlpha: 0.30, elapsed: elapsed)
+        let factor = min(retained, radius / max(hypot(dx, dy), 0.0001))
+        return CGVector(dx: dx * factor, dy: dy * factor)
     }
 
     static func filteredPoint(previous: CGPoint, current: CGPoint,

@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Metal
 
@@ -37,8 +38,43 @@ enum LipInnerBoundaryCheck {
                 "Open mouth transition must be gradual")
         require(coverage(openEnd + 0.05, opening: 1) == 0,
                 "Open mouth must remain clear")
-        require(coverage(openEnd + 0.05, opening: 0.25) == 0,
-                "A visible opening must not retain closed-seam pigment")
+        require(coverage(openEnd + 0.05, opening: 0.25) == 0.75,
+                "A partial opening must use the visibility curve only once")
+        var smile = [CGPoint](repeating: .zero, count: 20)
+        for i in 1...9 {
+            let p = CGPoint(x: CGFloat(i * 10), y: CGFloat((i - 5) * (i - 5)))
+            smile[i] = p
+            smile[20 - i] = p
+        }
+        smile[5].y += 6
+        require(LipMouthClosure.pairedOpening(inner: smile, width: 100, angle: 0) == 0,
+                "A smile and one noisy point must not open the mask")
+        let rotation = CGAffineTransform(rotationAngle: 0.42)
+        for i in 1...9 { smile[i].y += 4 }
+        let gap = LipMouthClosure.pairedOpening(
+            inner: smile.map { $0.applying(rotation) }, width: 100, angle: 0.42)
+        require(abs((gap ?? 0) - 0.04) < 1e-6, "Paired opening must follow head roll")
+        let partial = LipMouthClosure.filteredOpening(
+            detected: 0.025, arOpening: 0.02, closed: false, previous: 0.020, elapsed: 1.0 / 30)
+        require(partial > 0.020 && partial < 0.025, "Small changes must be filtered")
+        require(LipMouthClosure.filteredOpening(
+            detected: 0.06, arOpening: 0.07, closed: true, previous: 0.06, elapsed: 1.0 / 60) == 0,
+            "Confident closure must fill the fold immediately")
+        require(LipMouthClosure.visibility(opening: 0.05) == 1, "An open mouth must clear")
+        require(LipMouthClosure.visibility(opening: 0.030) -
+                LipMouthClosure.visibility(opening: 0.023) < 0.31, "Aperture transition too abrupt")
+        require(LipMouthClosure.shouldHoldPair(mismatchSince: 1, now: 1.02, shapeTime: 0.93, latestTime: 0.97),
+                "A short mismatch should keep a matched pair")
+        require(!LipMouthClosure.shouldHoldPair(mismatchSince: 1, now: 1.06, shapeTime: 0.93, latestTime: 0.97),
+                "A delayed completion must not freeze the pose")
+        require(!LipMouthClosure.shouldHoldPair(mismatchSince: 1, now: 1.02, shapeTime: 0.7, latestTime: 0.97),
+                "Never revive a stale contour")
+        require(LipInnerBoundaryLayout.toothGuard(center: 1, support: 0, opening: 1) == 0,
+                "A single highlight cannot remove pigment")
+        require(LipInnerBoundaryLayout.toothGuard(center: 1, support: 3, opening: 1) == 1,
+                "Protect a bright connected tooth region")
+        require(LipInnerBoundaryLayout.toothGuard(center: 1, support: 4, opening: 0) == 0,
+                "Do not remove pigment on a closed mouth")
         for distance in [CGFloat(1.5), 4, 12, 20] {
             require(coverage(distance, opening: 0) == 1,
                     "Closed inner polygon must remain filled")
@@ -71,9 +107,9 @@ enum LipInnerBoundaryCheck {
                 "Closed mouth must not gain a dark stripe")
 
         var cases: [SIMD4<Float>] = []
-        var expected: [SIMD2<Float>] = []
+        var expected: [SIMD4<Float>] = []
         for opening in [CGFloat(0), 0.10, 0.25, 0.5, 0.75, 1] {
-            for thickness in [CGFloat(2), 8, 24] {
+            for thickness in [CGFloat(2), 5, 8, 24] {
                 var previous: CGFloat = 1
                 for step in -80...160 {
                     let distance = CGFloat(step) / 8
@@ -83,9 +119,13 @@ enum LipInnerBoundaryCheck {
                     previous = alpha
                     for scale: Float in [0.75, 1, 2] {
                         cases.append(SIMD4(Float(distance), Float(thickness), Float(opening), scale))
-                        expected.append(SIMD2(
+                        expected.append(SIMD4(
                             Float(alpha),
-                            Float(shade(distance, opening: opening, thickness: thickness))
+                            Float(shade(distance, opening: opening, thickness: thickness)),
+                            LipInnerBoundaryLayout.toothGuard(
+                                center: 0.9, support: Float(thickness) / 4, opening: Float(opening)),
+                            LipInnerBoundaryLayout.pigmentTransfer(
+                                grain: Float(opening), relief: Float(distance), matte: scale > 1)
                         ))
                     }
                 }
@@ -100,14 +140,14 @@ enum LipInnerBoundaryCheck {
         }
         guard let device = MTLCreateSystemDefaultDevice(),
               let queue = device.makeCommandQueue() else {
-            print("PASS: painted inner edge, recessed lip colour, open-mouth cutout, full closed inner fill; Metal GPU unavailable on this host")
+            print("PASS: paired opening, synchronized cutout, tooth protection and pigment transfer; Metal GPU unavailable on this host")
             return
         }
         let shader = String(source[start.upperBound..<end.lowerBound]) + """
 
         kernel void lip_profile_check(
             const device float4 *cases [[buffer(0)]],
-            device float2 *results [[buffer(1)]],
+            device float4 *results [[buffer(1)]],
             uint index [[thread_position_in_grid]]) {
             float4 item = cases[index];
             LipFeatherUniforms profile = {};
@@ -118,9 +158,11 @@ enum LipInnerBoundaryCheck {
             profile.openRecessDarkening = \(LipInnerBoundaryLayout.openRecessDarkening);
             profile.closedRecessDarkening = \(LipInnerBoundaryLayout.closedRecessDarkening);
             profile.apertureClosure = 1.0 - item.z;
-            results[index] = float2(
+            results[index] = float4(
                 lip_inner_coverage(item.x * item.w, profile),
-                lip_inner_recess_shade(item.x * item.w, item.y * item.w, profile)
+                lip_inner_recess_shade(item.x * item.w, item.y * item.w, profile),
+                lip_tooth_guard(0.9, item.y / 4.0, item.z),
+                lip_pigment_transfer(item.z, item.x, item.w > 1.0)
             );
         }
         """
@@ -134,9 +176,17 @@ enum LipInnerBoundaryCheck {
                       device.makeBuffer(bytes: $0, length: bytes.count, options: .storageModeShared)
                   }
               }),
-              let outputs = device.makeBuffer(length: expected.count * MemoryLayout<SIMD2<Float>>.stride,
+              let outputs = device.makeBuffer(length: expected.count * MemoryLayout<SIMD4<Float>>.stride,
                                               options: .storageModeShared) else {
             throw NSError(domain: "LipInnerBoundaryCheck", code: 2)
+        }
+        for name in ["lip_fragment", "liner_fragment"] {
+            let descriptor = MTLRenderPipelineDescriptor()
+            descriptor.vertexFunction = library.makeFunction(name: "lip_vertex")
+            descriptor.fragmentFunction = library.makeFunction(name: name)
+            descriptor.colorAttachments[0].pixelFormat = name == "lip_fragment" ? .rgba16Float : .rgba8Unorm
+            if name == "lip_fragment" { descriptor.colorAttachments[1].pixelFormat = .rg16Float }
+            _ = try device.makeRenderPipelineState(descriptor: descriptor)
         }
         _ = try device.makeComputePipelineState(function: compositor)
         let pipeline = try device.makeComputePipelineState(function: function)
@@ -152,18 +202,15 @@ enum LipInnerBoundaryCheck {
         commandBuffer.waitUntilCompleted()
         if let error = commandBuffer.error { throw error }
         require(commandBuffer.status == .completed, "GPU check did not complete")
-        let actual = outputs.contents().bindMemory(to: SIMD2<Float>.self, capacity: expected.count)
+        let actual = outputs.contents().bindMemory(to: SIMD4<Float>.self, capacity: expected.count)
         var maximumError: Float = 0
         for index in expected.indices {
-            require(actual[index].x.isFinite && actual[index].y.isFinite,
-                    "Metal produced non-finite inner profile")
-            maximumError = max(
-                maximumError,
-                abs(actual[index].x - expected[index].x),
-                abs(actual[index].y - expected[index].y)
-            )
+            for channel in 0..<4 {
+                require(actual[index][channel].isFinite, "Metal produced non-finite output")
+                maximumError = max(maximumError, abs(actual[index][channel] - expected[index][channel]))
+            }
         }
         require(maximumError < 0.00002, "CPU/Metal inner profile mismatch: \(maximumError)")
-        print("PASS: painted inner edge, recessed lip colour, open-mouth cutout, full closed inner fill; \(expected.count) CPU/Metal comparisons, max error \(maximumError)")
+        print("PASS: paired opening, synchronized cutout, tooth protection and pigment transfer; \(expected.count) CPU/Metal comparisons, max error \(maximumError)")
     }
 }
