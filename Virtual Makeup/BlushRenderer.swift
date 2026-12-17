@@ -1,489 +1,481 @@
 import ARKit
-import CoreImage
-import ImageIO
-import MediaPipeTasksVision
-import Metal
 import SceneKit
 import simd
-import SwiftUI
 import UIKit
 
+/// A face-surface tint following the upper cheekbones toward the temples.
 final class BlushRenderer {
-    private let rootNode = SCNNode()
-    private let leftNode = SCNNode()
-    private let rightNode = SCNNode()
-    private let leftMaterial = SCNMaterial()
-    private let rightMaterial = SCNMaterial()
-    private var lastColor: UIColor?
-    private var lastOpacity: Double = -1
-    private var cheekRegionVertexCount = 0
-    private var leftCheekIndices: [Int] = []
-    private var rightCheekIndices: [Int] = []
+    private static let textureSize = 256
+    private static let shineTextureSize = 128
+    private static let coverageSamples = makeCoverageSamples()
+
+    private struct CoverageSample {
+        let coverage: Double
+    }
+
+    private let node = SCNNode()
+    private let shineNode = SCNNode()
+    private let material = SCNMaterial()
+    private let shineMaterial = SCNMaterial()
+    private var style: BlushStyle?
+    private var hasShineTexture = false
+    private var triangleElement: SCNGeometryElement?
+    private var triangleVertexCount = 0
 
     init() {
-        rootNode.name = "blush.root"
-        rootNode.renderingOrder = 80
-        leftNode.name = "blush.left"
-        rightNode.name = "blush.right"
-        rootNode.addChildNode(leftNode)
-        rootNode.addChildNode(rightNode)
+        node.name = "blush.cheekbones"
+        node.renderingOrder = 80
+        node.isHidden = true
+        material.lightingModel = .constant
+        // Multiply tints the camera image itself, retaining skin detail and light.
+        material.blendMode = .multiply
+        material.transparency = 1
+        material.isDoubleSided = true
+        material.readsFromDepthBuffer = true
+        material.writesToDepthBuffer = false
+        material.diffuse.magnificationFilter = .linear
+        material.diffuse.minificationFilter = .linear
+        material.diffuse.mipFilter = .linear
 
-        configureMaterial(leftMaterial)
-        configureMaterial(rightMaterial)
-        leftNode.geometry = Self.makeBlushGeometry(material: leftMaterial)
-        rightNode.geometry = Self.makeBlushGeometry(material: rightMaterial)
+        shineNode.name = "blush.cameraShine"
+        shineNode.renderingOrder = 81
+        shineNode.isHidden = true
+        shineMaterial.lightingModel = .constant
+        shineMaterial.blendMode = .alpha
+        shineMaterial.transparencyMode = .aOne
+        shineMaterial.diffuse.contents = UIColor.white
+        shineMaterial.transparent.textureComponents = .alpha
+        shineMaterial.isDoubleSided = true
+        shineMaterial.readsFromDepthBuffer = true
+        shineMaterial.writesToDepthBuffer = false
+        shineMaterial.transparent.magnificationFilter = .linear
+        shineMaterial.transparent.minificationFilter = .linear
+        shineMaterial.transparent.mipFilter = .linear
     }
 
     func attach(to faceNode: SCNNode) {
-        if rootNode.parent !== faceNode {
-            rootNode.removeFromParentNode()
-            faceNode.addChildNode(rootNode)
+        if node.parent !== faceNode {
+            node.removeFromParentNode()
+            faceNode.addChildNode(node)
+        }
+        if shineNode.parent !== faceNode {
+            shineNode.removeFromParentNode()
+            faceNode.addChildNode(shineNode)
         }
     }
 
-    func updateStyle(color: UIColor, opacity: Double) {
-        let clampedOpacity = max(0, min(opacity, 0.85))
-        let shouldUpdateTexture = lastColor.map { !Self.sameColor($0, color) } ?? true
-        if shouldUpdateTexture {
-            let image = Self.makeBlushTexture(color: color)
-            leftMaterial.diffuse.contents = image
-            rightMaterial.diffuse.contents = image
-            lastColor = color
-        }
-
-        guard abs(lastOpacity - clampedOpacity) > 0.003 else {
+    func updateStyle(_ newStyle: BlushStyle) {
+        guard newStyle != style else { return }
+        guard newStyle.opacity > 0.001 else {
+            style = newStyle
+            node.isHidden = true
+            shineNode.isHidden = true
+            shineMaterial.transparent.contents = nil
+            hasShineTexture = false
             return
         }
-        lastOpacity = clampedOpacity
-        leftMaterial.transparency = CGFloat(clampedOpacity)
-        rightMaterial.transparency = CGFloat(clampedOpacity)
-        rootNode.isHidden = clampedOpacity <= 0.01
+        guard let texture = Self.makeTexture(style: newStyle) else {
+            clear()
+            return
+        }
+        material.diffuse.contents = texture
+        if newStyle.finish != .radiant || style?.finish != .radiant {
+            shineMaterial.transparent.contents = nil
+            hasShineTexture = false
+        }
+        shineMaterial.transparency = CGFloat(max(0, min(newStyle.opacity, 1)) * 0.15)
+        style = newStyle
+        node.isHidden = node.geometry == nil
+        shineNode.isHidden = newStyle.finish != .radiant || !hasShineTexture || shineNode.geometry == nil
     }
 
     func render(faceAnchor: ARFaceAnchor) {
-        guard lastOpacity > 0.01 else {
-            rootNode.isHidden = true
+        guard let style, style.opacity > 0.001,
+              let bounds = FaceBounds(vertices: faceAnchor.geometry.vertices),
+              let element = element(for: faceAnchor.geometry) else {
+            clear()
             return
         }
 
         let vertices = faceAnchor.geometry.vertices
-        guard let bounds = Self.faceBounds(vertices: vertices) else {
-            clear()
-            return
+        let positions = vertices.map { point in
+            // The depth-only face mesh renders first. Lift the colour 1 mm to avoid z fighting.
+            SCNVector3(point.x, point.y, point.z + 0.001)
         }
-
-        guard let leftGeometry = Self.makeCheekMesh(
-            side: -1,
-            faceGeometry: faceAnchor.geometry,
-            bounds: bounds,
-            material: leftMaterial
-        ),
-              let rightGeometry = Self.makeCheekMesh(
-                side: 1,
-                faceGeometry: faceAnchor.geometry,
-                bounds: bounds,
-                material: rightMaterial
-              ) else {
-            clear()
-            return
+        let coordinates = vertices.map { point in
+            let x = (point.x - bounds.centerX) / bounds.halfWidth
+            let y = (point.y - bounds.minY) / bounds.height
+            return CGPoint(x: CGFloat((x + 1) * 0.5), y: CGFloat(1 - y))
         }
-
-        rootNode.isHidden = false
-        leftNode.simdTransform = matrix_identity_float4x4
-        rightNode.simdTransform = matrix_identity_float4x4
-        leftNode.geometry = leftGeometry
-        rightNode.geometry = rightGeometry
+        let sources = [
+            SCNGeometrySource(vertices: positions),
+            SCNGeometrySource(textureCoordinates: coordinates)
+        ]
+        let geometry = SCNGeometry(sources: sources, elements: [element])
+        geometry.materials = [material]
+        node.geometry = geometry
+        node.isHidden = false
+        if style.finish == .radiant, hasShineTexture {
+            let shineGeometry = SCNGeometry(sources: sources, elements: [element])
+            shineGeometry.materials = [shineMaterial]
+            shineNode.geometry = shineGeometry
+            shineNode.isHidden = false
+        } else {
+            shineNode.isHidden = true
+        }
     }
 
     func clear() {
-        rootNode.isHidden = true
+        node.isHidden = true
+        shineNode.isHidden = true
     }
 
-    private func configureMaterial(_ material: SCNMaterial) {
-        material.lightingModel = .constant
-        material.blendMode = .alpha
-        material.isDoubleSided = true
-        material.writesToDepthBuffer = false
-        material.readsFromDepthBuffer = false
-        material.diffuse.magnificationFilter = .linear
-        material.diffuse.minificationFilter = .linear
-        material.transparency = CGFloat(max(lastOpacity, 0))
+    func updateShineTexture(_ image: UIImage?) {
+        shineMaterial.transparent.contents = image
+        hasShineTexture = image != nil
+        shineNode.isHidden = style?.finish != .radiant ||
+            (style?.opacity ?? 0) <= 0.001 || !hasShineTexture || shineNode.geometry == nil
     }
 
-    private struct CheekPlacement {
-        let center: SIMD3<Float>
-        let xAxis: SIMD3<Float>
-        let yAxis: SIMD3<Float>
-        let normal: SIMD3<Float>
-        let width: Float
-        let height: Float
+    private func element(for geometry: ARFaceGeometry) -> SCNGeometryElement? {
+        let count = geometry.vertices.count
+        if count == triangleVertexCount, let triangleElement {
+            return triangleElement
+        }
+        let indices = geometry.triangleIndices.map(Int32.init)
+        guard count > 0, indices.count >= 3,
+              indices.allSatisfy({ $0 >= 0 && Int($0) < count }) else {
+            return nil
+        }
+        let data = indices.withUnsafeBytes { Data($0) }
+        let element = SCNGeometryElement(
+            data: data,
+            primitiveType: .triangles,
+            primitiveCount: indices.count / 3,
+            bytesPerIndex: MemoryLayout<Int32>.size
+        )
+        triangleVertexCount = count
+        triangleElement = element
+        return element
     }
 
     private struct FaceBounds {
-        let min: SIMD3<Float>
-        let max: SIMD3<Float>
+        let centerX: Float
+        let halfWidth: Float
+        let minY: Float
+        let height: Float
 
-        var center: SIMD3<Float> {
-            (min + max) * 0.5
-        }
-
-        var width: Float {
-            max.x - min.x
-        }
-
-        var height: Float {
-            max.y - min.y
-        }
-
-        var depth: Float {
-            max.z - min.z
-        }
-    }
-
-    private func updateCheekRegionsIfNeeded(vertices: [SIMD3<Float>], bounds: FaceBounds) {
-        guard cheekRegionVertexCount != vertices.count ||
-                leftCheekIndices.isEmpty ||
-                rightCheekIndices.isEmpty else {
-            return
-        }
-
-        cheekRegionVertexCount = vertices.count
-        leftCheekIndices = Self.cheekRegionIndices(side: -1, vertices: vertices, bounds: bounds)
-        rightCheekIndices = Self.cheekRegionIndices(side: 1, vertices: vertices, bounds: bounds)
-    }
-
-    private static func faceBounds(vertices: [SIMD3<Float>]) -> FaceBounds? {
-        guard var minPoint = vertices.first,
-              var maxPoint = vertices.first else {
-            return nil
-        }
-
-        for point in vertices.dropFirst() {
-            minPoint = simd_min(minPoint, point)
-            maxPoint = simd_max(maxPoint, point)
-        }
-
-        guard (maxPoint.x - minPoint.x) > 0.02,
-              (maxPoint.y - minPoint.y) > 0.02,
-              minPoint.x.isFinite,
-              minPoint.y.isFinite,
-              minPoint.z.isFinite,
-              maxPoint.x.isFinite,
-              maxPoint.y.isFinite,
-              maxPoint.z.isFinite else {
-            return nil
-        }
-
-        return FaceBounds(min: minPoint, max: maxPoint)
-    }
-
-    private static func cheekRegionIndices(side: Float,
-                                           vertices: [SIMD3<Float>],
-                                           bounds: FaceBounds) -> [Int] {
-        var weighted: [(score: Float, index: Int)] = []
-        weighted.reserveCapacity(96)
-
-        for (index, point) in vertices.enumerated() {
-            guard let normalized = normalizedFacePoint(point, bounds: bounds) else {
-                continue
+        init?(vertices: [SIMD3<Float>]) {
+            guard let first = vertices.first else { return nil }
+            var minX = first.x
+            var maxX = first.x
+            var minY = first.y
+            var maxY = first.y
+            for point in vertices {
+                guard point.x.isFinite, point.y.isFinite, point.z.isFinite else {
+                    return nil
+                }
+                minX = min(minX, point.x)
+                maxX = max(maxX, point.x)
+                minY = min(minY, point.y)
+                maxY = max(maxY, point.y)
             }
+            guard maxX - minX > 0.02, maxY - minY > 0.02 else { return nil }
+            centerX = (minX + maxX) * 0.5
+            halfWidth = (maxX - minX) * 0.5
+            self.minY = minY
+            height = maxY - minY
+        }
+    }
 
-            let cheekX = normalized.x * side
-            let cheekY = normalized.y
-            let ovalScore = cheekOvalScore(cheekX: cheekX, cheekY: cheekY)
-            guard ovalScore > 0 else {
-                continue
+    final class CameraShineSampler {
+        private struct Candidate {
+            let x: Double
+            let y: Double
+            let luminance: Double
+            let coverage: Double
+        }
+
+        private struct Peak {
+            var x: Double
+            var y: Double
+            var strength: Double
+        }
+
+        private var anchorIdentifier: UUID?
+        private var previousTimestamp: TimeInterval?
+        private var leftPeak = Peak(x: -0.72, y: 0.52, strength: 0)
+        private var rightPeak = Peak(x: 0.72, y: 0.52, strength: 0)
+
+        func makeTexture(frame: ARFrame,
+                         faceAnchor: ARFaceAnchor,
+                         orientation: UIInterfaceOrientation,
+                         viewportSize: CGSize) -> UIImage? {
+            guard viewportSize.width > 1, viewportSize.height > 1,
+                  orientation != .unknown,
+                  let bounds = FaceBounds(vertices: faceAnchor.geometry.vertices) else {
+                return nil
             }
-
-            weighted.append((ovalScore, index))
-        }
-
-        return weighted
-            .sorted { $0.score > $1.score }
-            .prefix(96)
-            .map(\.index)
-    }
-
-    private static func cheekPlacement(side: Float,
-                                       vertices: [SIMD3<Float>],
-                                       indices: [Int],
-                                       bounds: FaceBounds) -> CheekPlacement? {
-        guard !indices.isEmpty else {
-            return nil
-        }
-
-        var center = SIMD3<Float>(repeating: 0)
-        var weightSum: Float = 0
-        for index in indices where index < vertices.count {
-            let point = vertices[index]
-            guard let normalized = normalizedFacePoint(point, bounds: bounds) else {
-                continue
+            let pixelBuffer = frame.capturedImage
+            guard CVPixelBufferGetPlaneCount(pixelBuffer) > 0,
+                  CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else {
+                return nil
             }
-
-            let weight = max(cheekOvalScore(cheekX: normalized.x * side, cheekY: normalized.y), 0.05)
-            center += point * weight
-            weightSum += weight
-        }
-
-        guard weightSum > 0 else {
-            return nil
-        }
-        center /= max(weightSum, 0.0001)
-
-        let outwardZ = max(bounds.depth * 0.32, 0.018)
-        let normal = simd_normalize(SIMD3<Float>(
-            side * bounds.width * 0.17,
-            bounds.height * 0.02,
-            outwardZ
-        ))
-
-        var xAxis = SIMD3<Float>(1, 0, 0) - normal * simd_dot(SIMD3<Float>(1, 0, 0), normal)
-        if simd_length(xAxis) < 0.001 {
-            xAxis = SIMD3<Float>(side, 0, 0)
-        } else {
-            xAxis = simd_normalize(xAxis)
-        }
-
-        var yAxis = SIMD3<Float>(0, 1, 0) - normal * simd_dot(SIMD3<Float>(0, 1, 0), normal)
-        yAxis -= xAxis * simd_dot(yAxis, xAxis)
-        if simd_length(yAxis) < 0.001 {
-            yAxis = simd_normalize(simd_cross(normal, xAxis))
-        } else {
-            yAxis = simd_normalize(yAxis)
-        }
-
-        return CheekPlacement(
-            center: center + normal * max(bounds.width * 0.014, 0.0012),
-            xAxis: xAxis,
-            yAxis: yAxis,
-            normal: normal,
-            width: max(bounds.width * 0.58, 0.082),
-            height: max(bounds.width * 0.36, 0.054)
-        )
-    }
-
-    private static func normalizedFacePoint(_ point: SIMD3<Float>, bounds: FaceBounds) -> SIMD3<Float>? {
-        let width = max(bounds.width, 0.0001)
-        let height = max(bounds.height, 0.0001)
-        let depth = max(bounds.depth, 0.0001)
-        let x = (point.x - bounds.center.x) / (width * 0.5)
-        let y = (point.y - bounds.min.y) / height
-        let z = (point.z - bounds.min.z) / depth
-        guard x.isFinite, y.isFinite, z.isFinite else {
-            return nil
-        }
-        return SIMD3<Float>(x, y, z)
-    }
-
-    private static func cheekOvalScore(cheekX: Float, cheekY: Float) -> Float {
-        guard cheekX > 0.32,
-              cheekX < 0.92,
-              cheekY > 0.30,
-              cheekY < 0.59 else {
-            return 0
-        }
-
-        let dx = (cheekX - 0.60) / 0.30
-        let dy = (cheekY - 0.45) / 0.15
-        let distance = dx * dx + dy * dy
-        guard distance < 1 else {
-            return 0
-        }
-        let core = 1 - distance
-        return core * core
-    }
-
-    private static func makeCheekMesh(side: Float,
-                                      faceGeometry: ARFaceGeometry,
-                                      bounds: FaceBounds,
-                                      material: SCNMaterial) -> SCNGeometry? {
-        let vertices = faceGeometry.vertices
-        let triangleIndices = faceGeometry.triangleIndices
-        guard !vertices.isEmpty,
-              triangleIndices.count >= 3 else {
-            return nil
-        }
-
-        var scnVertices: [SCNVector3] = []
-        var textureCoordinates: [CGPoint] = []
-        scnVertices.reserveCapacity(vertices.count)
-        textureCoordinates.reserveCapacity(vertices.count)
-
-        for point in vertices {
-            scnVertices.append(SCNVector3(point.x, point.y, point.z))
-            textureCoordinates.append(cheekTextureCoordinate(point, side: side, bounds: bounds))
-        }
-
-        var indices: [Int32] = []
-        indices.reserveCapacity(triangleIndices.count)
-        for triangleStart in stride(from: 0, to: triangleIndices.count - 2, by: 3) {
-            let a = Int(triangleIndices[triangleStart])
-            let b = Int(triangleIndices[triangleStart + 1])
-            let c = Int(triangleIndices[triangleStart + 2])
-            guard a >= 0, b >= 0, c >= 0,
-                  a < vertices.count,
-                  b < vertices.count,
-                  c < vertices.count else {
-                continue
-            }
-
-            let scoreA = cheekScore(vertices[a], side: side, bounds: bounds)
-            let scoreB = cheekScore(vertices[b], side: side, bounds: bounds)
-            let scoreC = cheekScore(vertices[c], side: side, bounds: bounds)
-            guard min(scoreA, scoreB, scoreC) > 0.018 else {
-                continue
-            }
-            indices.append(contentsOf: [Int32(a), Int32(b), Int32(c)])
-        }
-
-        guard indices.count >= 3 else {
-            return nil
-        }
-
-        let vertexSource = SCNGeometrySource(vertices: scnVertices)
-        let textureSource = SCNGeometrySource(textureCoordinates: textureCoordinates)
-        let indexData = Data(bytes: indices, count: indices.count * MemoryLayout<Int32>.size)
-        let element = SCNGeometryElement(
-            data: indexData,
-            primitiveType: .triangles,
-            primitiveCount: indices.count / 3,
-            bytesPerIndex: MemoryLayout<Int32>.size
-        )
-        let geometry = SCNGeometry(sources: [vertexSource, textureSource], elements: [element])
-        geometry.materials = [material]
-        return geometry
-    }
-
-    private static func cheekScore(_ point: SIMD3<Float>, side: Float, bounds: FaceBounds) -> Float {
-        guard let normalized = normalizedFacePoint(point, bounds: bounds) else {
-            return 0
-        }
-        return cheekOvalScore(cheekX: normalized.x * side, cheekY: normalized.y)
-    }
-
-    private static func cheekTextureCoordinate(_ point: SIMD3<Float>,
-                                               side: Float,
-                                               bounds: FaceBounds) -> CGPoint {
-        guard let normalized = normalizedFacePoint(point, bounds: bounds) else {
-            return CGPoint(x: 0.5, y: 0.5)
-        }
-
-        let cheekX = normalized.x * side
-        let cheekY = normalized.y
-        let u = 0.5 + CGFloat((cheekX - 0.56) / 0.39) * 0.5
-        let v = 0.5 - CGFloat((cheekY - 0.44) / 0.20) * 0.5
-        return CGPoint(x: max(0, min(1, u)), y: max(0, min(1, v)))
-    }
-
-    private static func makeBlushGeometry(material: SCNMaterial) -> SCNGeometry {
-        let columns = 6
-        let rows = 5
-        var vertices: [SCNVector3] = []
-        var textureCoordinates: [CGPoint] = []
-        var indices: [Int32] = []
-
-        for row in 0..<rows {
-            let v = Float(row) / Float(rows - 1)
-            let y = v - 0.5
-            for column in 0..<columns {
-                let u = Float(column) / Float(columns - 1)
-                let x = u - 0.5
-                let radial = min(1, (x * x) / 0.25 + (y * y) / 0.18)
-                let z = (1 - radial) * 0.0014
-                vertices.append(SCNVector3(x, y, z))
-                textureCoordinates.append(CGPoint(x: CGFloat(u), y: CGFloat(1 - v)))
-            }
-        }
-
-        for row in 0..<(rows - 1) {
-            for column in 0..<(columns - 1) {
-                let a = Int32(row * columns + column)
-                let b = Int32(row * columns + column + 1)
-                let c = Int32((row + 1) * columns + column)
-                let d = Int32((row + 1) * columns + column + 1)
-                indices.append(contentsOf: [a, c, b, b, c, d])
-            }
-        }
-
-        let vertexSource = SCNGeometrySource(vertices: vertices)
-        let textureSource = SCNGeometrySource(textureCoordinates: textureCoordinates)
-        let indexData = Data(bytes: indices, count: indices.count * MemoryLayout<Int32>.size)
-        let element = SCNGeometryElement(
-            data: indexData,
-            primitiveType: .triangles,
-            primitiveCount: indices.count / 3,
-            bytesPerIndex: MemoryLayout<Int32>.size
-        )
-        let geometry = SCNGeometry(sources: [vertexSource, textureSource], elements: [element])
-        geometry.materials = [material]
-        return geometry
-    }
-
-    private static func sameColor(_ first: UIColor, _ second: UIColor) -> Bool {
-        var firstRed: CGFloat = 0
-        var firstGreen: CGFloat = 0
-        var firstBlue: CGFloat = 0
-        var firstAlpha: CGFloat = 0
-        var secondRed: CGFloat = 0
-        var secondGreen: CGFloat = 0
-        var secondBlue: CGFloat = 0
-        var secondAlpha: CGFloat = 0
-        first.getRed(&firstRed, green: &firstGreen, blue: &firstBlue, alpha: &firstAlpha)
-        second.getRed(&secondRed, green: &secondGreen, blue: &secondBlue, alpha: &secondAlpha)
-        return abs(firstRed - secondRed) < 0.002 &&
-            abs(firstGreen - secondGreen) < 0.002 &&
-            abs(firstBlue - secondBlue) < 0.002 &&
-            abs(firstAlpha - secondAlpha) < 0.002
-    }
-
-    private static func makeBlushTexture(color: UIColor) -> UIImage {
-        let size = CGSize(width: 256, height: 180)
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        format.opaque = false
-        return UIGraphicsImageRenderer(size: size, format: format).image { context in
-            let rect = CGRect(origin: .zero, size: size)
-            guard let cgContext = UIGraphicsGetCurrentContext() else {
-                return
-            }
-
-            var red: CGFloat = 0
-            var green: CGFloat = 0
-            var blue: CGFloat = 0
-            var alpha: CGFloat = 0
-            color.getRed(&red, green: &green, blue: &blue, alpha: &alpha)
-            let center = CGPoint(x: rect.midX, y: rect.midY)
-            let colors = [
-                UIColor(red: red, green: green, blue: blue, alpha: 0.58).cgColor,
-                UIColor(red: red, green: green, blue: blue, alpha: 0.34).cgColor,
-                UIColor(red: red, green: green, blue: blue, alpha: 0.13).cgColor,
-                UIColor(red: red, green: green, blue: blue, alpha: 0.0).cgColor
-            ] as CFArray
-            let locations: [CGFloat] = [0.0, 0.48, 0.82, 1.0]
-            guard let gradient = CGGradient(
-                colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                colors: colors,
-                locations: locations
-            ) else {
-                return
-            }
-
-            cgContext.saveGState()
-            cgContext.translateBy(x: center.x, y: center.y)
-            cgContext.scaleBy(x: 1.0, y: 0.62)
-            cgContext.translateBy(x: -center.x, y: -center.y)
-            cgContext.drawRadialGradient(
-                gradient,
-                startCenter: center,
-                startRadius: 0,
-                endCenter: center,
-                endRadius: size.width * 0.56,
-                options: [.drawsAfterEndLocation]
+            defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+            guard let base = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) else { return nil }
+            let imageWidth = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
+            let imageHeight = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
+            let rowBytes = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
+            guard imageWidth > 1, imageHeight > 1, rowBytes >= imageWidth else { return nil }
+            let lumaBytes = base.assumingMemoryBound(to: UInt8.self)
+            let videoRange = CVPixelBufferGetPixelFormatType(pixelBuffer) ==
+                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            let imageToViewport = frame.displayTransform(
+                for: orientation, viewportSize: viewportSize
             )
-            cgContext.restoreGState()
+            let determinant = imageToViewport.a * imageToViewport.d -
+                imageToViewport.b * imageToViewport.c
+            guard determinant.isFinite, abs(determinant) > 0.000_001 else { return nil }
+            let viewportToImage = imageToViewport.inverted()
+            var leftCandidates: [Candidate] = []
+            var rightCandidates: [Candidate] = []
 
-            UIColor.white.withAlphaComponent(0.06).setFill()
-            context.cgContext.fillEllipse(in: CGRect(x: 82, y: 54, width: 74, height: 38))
+            for vertex in faceAnchor.geometry.vertices {
+                let x = Double((vertex.x - bounds.centerX) / bounds.halfWidth)
+                let y = Double((vertex.y - bounds.minY) / bounds.height)
+                guard x.isFinite, y.isFinite, abs(x) < 1, y > 0, y < 1 else { continue }
+                let column = min(textureSize - 1, max(0, Int((x + 1) * 0.5 * Double(textureSize))))
+                let row = min(textureSize - 1, max(0, Int((1 - y) * Double(textureSize))))
+                let coverage = coverageSamples[row * textureSize + column].coverage
+                guard coverage > 0.18 else { continue }
+
+                let world = faceAnchor.transform * SIMD4<Float>(vertex.x, vertex.y, vertex.z, 1)
+                guard world.x.isFinite, world.y.isFinite, world.z.isFinite,
+                      world.w.isFinite, abs(world.w) > 0.000_001 else { continue }
+                let screen = frame.camera.projectPoint(
+                    SIMD3<Float>(world.x, world.y, world.z) / world.w,
+                    orientation: orientation,
+                    viewportSize: viewportSize
+                )
+                guard screen.x.isFinite, screen.y.isFinite else { continue }
+                let viewportPoint = CGPoint(
+                    x: screen.x / viewportSize.width,
+                    y: screen.y / viewportSize.height
+                )
+                let imagePoint = viewportPoint.applying(viewportToImage)
+                guard imagePoint.x >= 0, imagePoint.x < 1,
+                      imagePoint.y >= 0, imagePoint.y < 1 else { continue }
+                let pixelX = min(imageWidth - 1, Int(imagePoint.x * CGFloat(imageWidth)))
+                let pixelY = min(imageHeight - 1, Int(imagePoint.y * CGFloat(imageHeight)))
+                let rawLuma = Double(lumaBytes[pixelY * rowBytes + pixelX])
+                let luminance = videoRange ?
+                    max(0, min((rawLuma - 16) / 219, 1)) : rawLuma / 255
+                let candidate = Candidate(x: x, y: y, luminance: luminance, coverage: coverage)
+                if x < 0 {
+                    leftCandidates.append(candidate)
+                } else {
+                    rightCandidates.append(candidate)
+                }
+            }
+
+            if anchorIdentifier != faceAnchor.identifier ||
+                previousTimestamp.map({ frame.timestamp - $0 > 0.4 || frame.timestamp <= $0 }) == true {
+                anchorIdentifier = faceAnchor.identifier
+                leftPeak = Peak(x: -0.72, y: 0.52, strength: 0)
+                rightPeak = Peak(x: 0.72, y: 0.52, strength: 0)
+                previousTimestamp = nil
+            }
+            let elapsed = previousTimestamp.map { min(max(frame.timestamp - $0, 0), 0.3) } ?? 0.1
+            previousTimestamp = frame.timestamp
+            let response = 1 - exp(-elapsed / 0.16)
+            Self.update(&leftPeak, toward: Self.peak(in: leftCandidates), response: response)
+            Self.update(&rightPeak, toward: Self.peak(in: rightCandidates), response: response)
+            let faceInCamera = simd_inverse(frame.camera.transform) * faceAnchor.transform
+            let faceForward = faceInCamera.columns.2
+            let yawDegrees = Double(atan2(abs(faceForward.x), abs(faceForward.z)) * 180 / .pi)
+            let yawProgress = max(0, min((yawDegrees - 4) / 19, 1))
+            let easedYaw = yawProgress * yawProgress * (3 - 2 * yawProgress)
+            let viewStrength = 0.08 + 0.92 * easedYaw
+#if DEBUG
+            LipDebugLog.throttled(
+                "blush_shine_samples", interval: 1,
+                "blush_shine samples=\(leftCandidates.count)/\(rightCandidates.count) " +
+                    "strength=\(String(format: "%.2f", leftPeak.strength))/" +
+                    "\(String(format: "%.2f", rightPeak.strength)) " +
+                    "view=\(String(format: "%.2f", viewStrength))"
+            )
+#endif
+            return makeShineTexture(viewStrength: viewStrength)
         }
+
+        private static func peak(in candidates: [Candidate]) -> Peak? {
+            guard candidates.count >= 6 else { return nil }
+            let luminances = candidates.map(\.luminance).sorted()
+            let threshold = max(0.42, luminances[luminances.count / 2] + 0.04)
+            var weightedCandidates: [(candidate: Candidate, weight: Double)] = []
+            for candidate in candidates {
+                let progress = max(0, min((candidate.luminance - threshold) / 0.14, 1))
+                let weight = progress * progress * (3 - 2 * progress) * candidate.coverage
+                guard weight > 0.06 else { continue }
+                weightedCandidates.append((candidate, weight))
+            }
+            guard weightedCandidates.count >= 2 else { return nil }
+            var strongestCluster: (x: Double, y: Double, weight: Double)?
+            for seed in weightedCandidates {
+                var weightedX = 0.0
+                var weightedY = 0.0
+                var totalWeight = 0.0
+                var support = 0
+                for sample in weightedCandidates {
+                    let dx = (sample.candidate.x - seed.candidate.x) / 0.16
+                    let dy = (sample.candidate.y - seed.candidate.y) / 0.07
+                    guard dx * dx + dy * dy < 1 else { continue }
+                    weightedX += sample.candidate.x * sample.weight
+                    weightedY += sample.candidate.y * sample.weight
+                    totalWeight += sample.weight
+                    support += 1
+                }
+                guard support >= 2, totalWeight > 0.35,
+                      totalWeight > (strongestCluster?.weight ?? 0) else { continue }
+                strongestCluster = (
+                    x: weightedX / totalWeight,
+                    y: weightedY / totalWeight,
+                    weight: totalWeight
+                )
+            }
+            guard let strongestCluster else { return nil }
+            return Peak(
+                x: strongestCluster.x,
+                y: strongestCluster.y,
+                strength: min(1, strongestCluster.weight / 2.5)
+            )
+        }
+
+        private static func update(_ peak: inout Peak, toward target: Peak?, response: Double) {
+            guard let target else {
+                peak.strength *= 1 - response
+                return
+            }
+            if peak.strength < 0.02 {
+                peak.x = target.x
+                peak.y = target.y
+            } else {
+                peak.x += (target.x - peak.x) * response
+                peak.y += (target.y - peak.y) * response
+            }
+            peak.strength += (target.strength - peak.strength) * response
+        }
+
+        private func makeShineTexture(viewStrength: Double) -> UIImage? {
+            guard max(leftPeak.strength, rightPeak.strength) > 0.01 else { return nil }
+            var pixels = [UInt8](repeating: 0, count: shineTextureSize * shineTextureSize * 4)
+            for row in 0..<shineTextureSize {
+                let y = 1 - (Double(row) + 0.5) / Double(shineTextureSize)
+                for column in 0..<shineTextureSize {
+                    let x = ((Double(column) + 0.5) / Double(shineTextureSize) - 0.5) * 2
+                    let coverage = coverageSamples[
+                        min(textureSize - 1, row * textureSize / shineTextureSize) * textureSize +
+                        min(textureSize - 1, column * textureSize / shineTextureSize)
+                    ].coverage
+                    guard coverage > 0 else { continue }
+                    let peak = x < 0 ? leftPeak : rightPeak
+                    let coreX = (x - peak.x) / 0.075
+                    let coreY = (y - peak.y) / 0.028
+                    let haloX = (x - peak.x) / 0.19
+                    let haloY = (y - peak.y) / 0.08
+                    let core = exp(-0.5 * (coreX * coreX + coreY * coreY))
+                    let halo = exp(-0.5 * (haloX * haloX + haloY * haloY))
+                    let alpha = min(1, pow(coverage, 0.7) * peak.strength * viewStrength *
+                        (0.72 * core + 0.10 * halo))
+                    pixels[(row * shineTextureSize + column) * 4 + 3] =
+                        UInt8((alpha * 255).rounded())
+                }
+            }
+            let data = Data(pixels)
+            guard let provider = CGDataProvider(data: data as CFData),
+                  let image = CGImage(
+                    width: shineTextureSize,
+                    height: shineTextureSize,
+                    bitsPerComponent: 8,
+                    bitsPerPixel: 32,
+                    bytesPerRow: shineTextureSize * 4,
+                    space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                    provider: provider,
+                    decode: nil,
+                    shouldInterpolate: true,
+                    intent: .defaultIntent
+                  ) else { return nil }
+            return UIImage(cgImage: image)
+        }
+    }
+
+    private static func makeCoverageSamples() -> [CoverageSample] {
+        var samples = [CoverageSample](
+            repeating: CoverageSample(coverage: 0),
+            count: textureSize * textureSize
+        )
+        for row in 0..<textureSize {
+            let y = 1 - (Double(row) + 0.5) / Double(textureSize)
+            for column in 0..<textureSize {
+                let x = ((Double(column) + 0.5) / Double(textureSize) - 0.5) * 2
+                let cheekX = abs(x)
+                // Keep the inner cheek below the temple-side rise and above the cheek apple.
+                let arcX = cheekX - 0.55
+                let curvature = arcX < 0 ? -0.22 : 0.42
+                let ridgeY = 0.49 + curvature * arcX * arcX
+                let horizontalCenter = 0.72
+                let horizontalRadius = cheekX < horizontalCenter ? 0.47 : 0.5
+                let horizontalProgress = abs(cheekX - horizontalCenter) / horizontalRadius
+                let verticalProgress = abs(y - ridgeY) / 0.19
+                guard horizontalProgress < 1, verticalProgress < 1 else { continue }
+
+                let horizontalCoverage = 1 - horizontalProgress * horizontalProgress * (3 - 2 * horizontalProgress)
+                let verticalCoverage = 1 - verticalProgress * verticalProgress * (3 - 2 * verticalProgress)
+                samples[row * textureSize + column] = CoverageSample(
+                    coverage: horizontalCoverage * verticalCoverage
+                )
+            }
+        }
+        return samples
+    }
+
+    private static func makeTexture(style: BlushStyle) -> UIImage? {
+        let red = Double((style.color.sourceSRGBHex >> 16) & 0xFF) / 255
+        let green = Double((style.color.sourceSRGBHex >> 8) & 0xFF) / 255
+        let blue = Double(style.color.sourceSRGBHex & 0xFF) / 255
+        let brightest = max(red, max(green, blue))
+        guard brightest > 0 else { return nil }
+        let shadeDepth = 1 - 0.22 * (1 - brightest)
+        let tintRed = shadeDepth * red / brightest
+        let tintGreen = shadeDepth * green / brightest
+        let tintBlue = shadeDepth * blue / brightest
+        let strength = style.density.coverage * max(0, min(style.opacity, 1)) * 0.72
+        var pixels = [UInt8](repeating: 255, count: textureSize * textureSize * 4)
+
+        for (index, sample) in coverageSamples.enumerated() where sample.coverage > 0 {
+            let tintAmount = strength * sample.coverage
+            let offset = index * 4
+            pixels[offset] = UInt8(((1 - tintAmount * (1 - tintRed)) * 255).rounded())
+            pixels[offset + 1] = UInt8(((1 - tintAmount * (1 - tintGreen)) * 255).rounded())
+            pixels[offset + 2] = UInt8(((1 - tintAmount * (1 - tintBlue)) * 255).rounded())
+        }
+
+        let data = Data(pixels)
+        guard let provider = CGDataProvider(data: data as CFData),
+              let image = CGImage(
+                width: textureSize,
+                height: textureSize,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: textureSize * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: true,
+                intent: .defaultIntent
+              ) else { return nil }
+        return UIImage(cgImage: image)
     }
 }

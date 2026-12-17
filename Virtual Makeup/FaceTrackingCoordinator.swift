@@ -29,10 +29,6 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
         let contour: LipContour
         let motionReference: LipMotionPose
     }
-    private struct PendingBlushStyle {
-        let color: UIColor
-        let opacity: Double
-    }
     private struct PendingLinerStyle {
         let opacity: Double
     }
@@ -43,9 +39,11 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
     private let ciContext = CIContext(options: [.cacheIntermediates: false])
     private let landmarkQueue = DispatchQueue(label: "VirtualMakeup.MediaPipeLandmarks", qos: .userInteractive)
     private let textureQueue = DispatchQueue(label: "VirtualMakeup.LipTexture", qos: .userInteractive)
+    private let blushShineQueue = DispatchQueue(label: "VirtualMakeup.BlushShine", qos: .userInitiated)
     private let lipTextureRenderer = LipTextureRenderer()
     private let lipMeshRenderer = LipMeshRenderer()
     private let blushRenderer = BlushRenderer()
+    private let blushShineSampler = BlushRenderer.CameraShineSampler()
     private let arRendererFPS = FPSMeter("ar_renderer")
     private let mediaPipeFPS = FPSMeter("mediapipe_result")
     private let textureFPS = FPSMeter("lip_texture")
@@ -59,6 +57,7 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
     private let meshStateLock = NSLock()
     private let rendererStateLock = NSLock()
     private let landmarkDebugLock = NSLock()
+    private let blushShineLock = NSLock()
 
     private var faceLandmarker: FaceLandmarker?
     private var cachedViewportSize: CGSize = .zero
@@ -156,7 +155,15 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
         opacity: 0.76
     )
     private var linerStyleRevision = 0
-    private var pendingBlushStyle: PendingBlushStyle?
+    private var pendingBlushStyle: BlushStyle?
+    private var blushShineIsEnabled = false // rendererStateLock
+    private var blushShineIsRendering = false // blushShineLock
+    private var lastBlushShineSubmitTime: CFTimeInterval? // blushShineLock
+    private var pendingBlushShine: (
+        anchorIdentifier: UUID,
+        timestamp: CFTimeInterval,
+        image: UIImage?
+    )? // blushShineLock
     private var selectedLipRenderingMode: LipMeshRenderingMode = .screenSpace2D
     private var pendingLipRenderingMode: LipMeshRenderingMode?
     private var rendererClearIsPending = false
@@ -355,12 +362,6 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
         invalidatePendingTextures()
     }
 
-    func updateBlush(color: UIColor, opacity: Double) {
-        rendererStateLock.lock()
-        pendingBlushStyle = PendingBlushStyle(color: color, opacity: opacity)
-        rendererStateLock.unlock()
-    }
-
     func updateLipLiner(color: UIColor, opacity: Double) {
         let snapshot = LinerRenderStyle.snapshot(color: color, opacity: opacity)
         rendererStateLock.lock()
@@ -380,6 +381,64 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
             lastTextureSubmitTime = nil
         }
         textureStateLock.unlock()
+    }
+
+    func updateBlush(_ style: BlushStyle) {
+        rendererStateLock.lock()
+        pendingBlushStyle = style
+        blushShineIsEnabled = style.finish == .radiant && style.opacity > 0.001
+        rendererStateLock.unlock()
+    }
+
+    private func scheduleBlushShine(frame: ARFrame,
+                                   faceAnchor: ARFaceAnchor,
+                                   orientation: UIInterfaceOrientation,
+                                   viewportSize: CGSize) {
+        rendererStateLock.lock()
+        let isEnabled = blushShineIsEnabled
+        rendererStateLock.unlock()
+        guard isEnabled else { return }
+
+        blushShineLock.lock()
+        let isRateLimited = lastBlushShineSubmitTime.map {
+            frame.timestamp > $0 && frame.timestamp - $0 < 0.10
+        } ?? false
+        let canSubmit = !blushShineIsRendering && !isRateLimited
+        if canSubmit {
+            blushShineIsRendering = true
+            lastBlushShineSubmitTime = frame.timestamp
+        }
+        blushShineLock.unlock()
+        guard canSubmit else { return }
+
+        blushShineQueue.async { [weak self] in
+            guard let self else { return }
+            let image = self.blushShineSampler.makeTexture(
+                frame: frame,
+                faceAnchor: faceAnchor,
+                orientation: orientation,
+                viewportSize: viewportSize
+            )
+            self.blushShineLock.lock()
+            self.pendingBlushShine = (
+                anchorIdentifier: faceAnchor.identifier,
+                timestamp: frame.timestamp,
+                image: image
+            )
+            self.blushShineIsRendering = false
+            self.blushShineLock.unlock()
+        }
+    }
+
+    private func installPendingBlushShine(for faceAnchor: ARFaceAnchor) {
+        blushShineLock.lock()
+        let pending = pendingBlushShine
+        pendingBlushShine = nil
+        blushShineLock.unlock()
+        guard let pending,
+              pending.anchorIdentifier == faceAnchor.identifier,
+              CACurrentMediaTime() - pending.timestamp < 0.35 else { return }
+        blushRenderer.updateShineTexture(pending.image)
     }
 
     func updateViewport(size: CGSize,
@@ -466,9 +525,8 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
             lipMeshRenderer.updateLightingFactor(sceneKitLightingFactor)
             lipMeshRenderer.updateOccluder(faceAnchor: faceAnchor, renderer: renderer, faceNode: node)
             blushRenderer.attach(to: node)
-
             blushRenderer.render(faceAnchor: faceAnchor)
-
+            installPendingBlushShine(for: faceAnchor)
             rendererStateLock.lock()
             rendererFace = (faceAnchor, node)
             rendererFaceUpdatedAt = CACurrentMediaTime()
@@ -491,11 +549,13 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
         applyPendingRendererState()
         guard currentSessionIsActive() else {
             lipMeshRenderer.renderUnavailable()
+            blushRenderer.clear()
             return
         }
         invalidateStalledTrackingIfNeeded(at: frameStart)
         guard hasRecentCameraFrame(at: frameStart) else {
             lipMeshRenderer.renderUnavailable()
+            blushRenderer.clear()
             return
         }
         rendererStateLock.lock()
@@ -682,6 +742,12 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
             anchorIdentifier: faceAnchor.identifier,
             transform: faceAnchor.transform,
             cameraTransform: frame.camera.transform
+        )
+        scheduleBlushShine(
+            frame: frame,
+            faceAnchor: faceAnchor,
+            orientation: viewport.orientation,
+            viewportSize: viewportSize
         )
         let faceInCamera = simd_inverse(frame.camera.transform) * faceAnchor.transform
         let faceForward = SIMD3<Float>(
@@ -6983,10 +7049,7 @@ final class Coordinator: NSObject, ARSCNViewDelegate, ARSessionDelegate, FaceLan
             lipMeshRenderer.updateLiner(opacity: linerStyle.opacity)
         }
         if let blushStyle {
-            blushRenderer.updateStyle(
-                color: blushStyle.color,
-                opacity: blushStyle.opacity
-            )
+            blushRenderer.updateStyle(blushStyle)
         }
     }
 

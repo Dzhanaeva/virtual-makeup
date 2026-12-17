@@ -1333,16 +1333,6 @@ final class LipTextureRenderer {
         return UIImage(cgImage: image, scale: renderScale, orientation: .up)
     }
 
-    private enum LinerMaskProfile {
-        static let inwardFeatherPixelsAt112: CGFloat = 20
-        static let outwardEdgePixelsAt112: CGFloat = 0.8
-        static let lowerInwardFeatherPixelsAt112: CGFloat = 9
-        static let lowerOutwardEdgePixelsAt112: CGFloat = 2.4
-        static let lowerReferenceOutsetPixelsAt112: CGFloat = 2.6
-        static let cornerFadePixelsAt112: CGFloat = 14
-        // Density remains in LipMeshRenderer's material opacity and UI slider.
-    }
-
     private static let linerSamplesPerSegment = 8
 
     /// One detected outer reference, with independent inward and outward alpha falloffs.
@@ -1407,14 +1397,7 @@ final class LipTextureRenderer {
               !innerSegments.isEmpty else { return nil }
 
         let scale = CGFloat(pixelHeight) / 112
-        let inwardFeather = LinerMaskProfile.inwardFeatherPixelsAt112 * scale
-        let outwardEdge = LinerMaskProfile.outwardEdgePixelsAt112 * scale
-        let lowerInwardFeather =
-            LinerMaskProfile.lowerInwardFeatherPixelsAt112 * scale
-        let lowerOutwardEdge =
-            LinerMaskProfile.lowerOutwardEdgePixelsAt112 * scale
-        let maximumOutwardEdge = max(outwardEdge, lowerOutwardEdge)
-        let cornerFadeDistance = LinerMaskProfile.cornerFadePixelsAt112 * scale
+        let maximumOutwardEdge = LipLinerStroke.maximumOutwardEdge * scale
         let rightCornerArc = outerSegments
             .prefix(10 * linerSamplesPerSegment)
             .reduce(CGFloat.zero) { $0 + sqrt($1.lengthSquared) }
@@ -1428,50 +1411,33 @@ final class LipTextureRenderer {
         let maxY = min(Int(ceil((yValues.max() ?? 0) + maximumOutwardEdge + 1)), pixelHeight - 1)
         guard minX <= maxX, minY <= maxY else { return nil }
 
-        func smoothStep(_ value: CGFloat) -> CGFloat {
-            let t = min(max(value, 0), 1)
-            return t * t * (3 - 2 * t)
-        }
+        guard rightCornerArc > 0, totalArc > rightCornerArc else { return nil }
 
         var rgba = [UInt8](repeating: 0, count: pixelWidth * pixelHeight * 4)
         for y in minY...maxY {
             for x in minX...maxX {
                 let point = CGPoint(x: CGFloat(x) + 0.5, y: CGFloat(y) + 0.5)
                 let outer = closestPoint(from: point, on: outerSegments)
-                let inside = outerPath.contains(point)
-                let lowerCornerDistance = min(
-                    outer.arcLength, rightCornerArc - outer.arcLength)
-                let lowerWeight = outer.arcLength <= rightCornerArc &&
-                    rightCornerArc > 0 ? smoothStep(
-                        lowerCornerDistance / cornerFadeDistance) : 0
-                let currentInwardFeather = inwardFeather +
-                    (lowerInwardFeather - inwardFeather) * lowerWeight
-                let currentOutwardEdge = outwardEdge +
-                    (lowerOutwardEdge - outwardEdge) * lowerWeight
-                let innerEdgeFade = currentInwardFeather * 0.25
-                let featherWidth = inside ?
-                    currentInwardFeather : currentOutwardEdge
-                guard outer.distanceSquared.isFinite,
-                      outer.distanceSquared < featherWidth * featherWidth,
-                      !innerPath.contains(point) else {
-                    continue
-                }
-
+                guard outer.distanceSquared.isFinite else { continue }
+                let lower = outer.arcLength <= rightCornerArc
+                let arc = lower ? outer.arcLength : outer.arcLength - rightCornerArc
+                let length = lower ? rightCornerArc : totalArc - rightCornerArc
+                let stroke = LipLinerStroke(
+                    lower: lower, arc: arc / scale, length: length / scale
+                )
+                let distance = sqrt(outer.distanceSquared) / scale
+                let coverage = stroke.coverage(
+                    inwardDistance: outerPath.contains(point) ? distance : -distance
+                )
+                guard coverage > 0, !innerPath.contains(point) else { continue }
                 let inner = closestPoint(from: point, on: innerSegments)
                 guard inner.distanceSquared.isFinite else { continue }
-                let edgeFade = smoothStep(
-                    sqrt(inner.distanceSquared) / innerEdgeFade
+                let innerFade = stroke.innerFade(distance: sqrt(inner.distanceSquared) / scale)
+                let transfer = LipLinerStroke.waxTransfer(
+                    u: Float(point.x) / Float(pixelWidth),
+                    v: Float(point.y) / Float(pixelHeight)
                 )
-                let contourFade = 1 - smoothStep(
-                    sqrt(outer.distanceSquared) / featherWidth
-                )
-                let distanceToCorner = min(
-                    min(outer.arcLength,
-                        abs(outer.arcLength - rightCornerArc)),
-                    totalArc - outer.arcLength
-                )
-                let cornerFade = smoothStep(distanceToCorner / cornerFadeDistance)
-                let alpha = edgeFade * contourFade * cornerFade
+                let alpha = min(coverage * innerFade * transfer, 1)
                 let byte = UInt8((alpha * 255).rounded())
                 let offset = (y * pixelWidth + x) * 4
                 rgba[offset] = byte
@@ -1521,7 +1487,7 @@ final class LipTextureRenderer {
         let lowerSampleCount = 10 * linerSamplesPerSegment
         guard samples.count > lowerSampleCount + 1 else { return nil }
         let scale = CGFloat(pixelHeight) / 112
-        let outset = LinerMaskProfile.lowerReferenceOutsetPixelsAt112 * scale
+        let outset = LipLinerStroke.lowerReferenceOutset * scale
         let outwardSign: CGFloat = samples[0].x >=
             samples[lowerSampleCount].x ? 1 : -1
         let original = samples
@@ -2876,33 +2842,6 @@ final class LipTextureRenderer {
         return (max(0.975, min(alpha, 1.008)), color)
     }
 
-    private static func shimmerHash(x: UInt32, y: UInt32) -> UInt32 {
-        var hash = (x &* 0x8da6b343) ^ (y &* 0xd8163841)
-        hash ^= hash >> 16
-        hash = hash &* 0x7feb352d
-        hash ^= hash >> 15
-        hash = hash &* 0x846ca68b
-        return hash ^ (hash >> 16)
-    }
-
-    private static func shimmerNoise(u: Float, v: Float) -> Float {
-        let gridX = u * 96
-        let gridY = v * 48
-        let cellX = UInt32(floor(gridX))
-        let cellY = UInt32(floor(gridY))
-        let fractionX = gridX - floor(gridX)
-        let fractionY = gridY - floor(gridY)
-        let weightX = fractionX * fractionX * (3 - 2 * fractionX)
-        let weightY = fractionY * fractionY * (3 - 2 * fractionY)
-        let first = Float(shimmerHash(x: cellX, y: cellY) & 1023) / 1023
-        let second = Float(shimmerHash(x: cellX + 1, y: cellY) & 1023) / 1023
-        let third = Float(shimmerHash(x: cellX, y: cellY + 1) & 1023) / 1023
-        let fourth = Float(shimmerHash(x: cellX + 1, y: cellY + 1) & 1023) / 1023
-        let upper = first + (second - first) * weightX
-        let lower = third + (fourth - third) * weightX
-        return upper + (lower - upper) * weightY
-    }
-
     private static func shimmerLayer(materialLuminance: Float,
                                       reflectionCoverage: Float,
                                       u: Float, v: Float,
@@ -2912,7 +2851,7 @@ final class LipTextureRenderer {
                                       sampler: CanonicalLipSampler,
                                       pixelWidth: Int,
                                       pixelHeight: Int) -> ShimmerLayer {
-        let grain = shimmerNoise(u: u, v: v)
+        let grain = LipTextureNoise.value(gridX: u * 96, gridY: v * 48)
         var light = smoothStep((materialLuminance - 0.025) / 0.195)
         let shapeLight = smoothStep((reflectionCoverage - 0.02) / 0.20)
         light = max(light, 0.45 * shapeLight)
@@ -2930,7 +2869,7 @@ final class LipTextureRenderer {
 
         let gridX = u * 96
         let gridY = v * 48
-        let particleHash = shimmerHash(
+        let particleHash = LipTextureNoise.hash(
             x: UInt32(floor(gridX)), y: UInt32(floor(gridY))
         )
         guard particleHash % 8 == 0 else {

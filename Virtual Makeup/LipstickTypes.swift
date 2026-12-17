@@ -14,7 +14,7 @@ struct LinerMaterialProfile: Equatable {
 
     static let wax = LinerMaterialProfile(
         pigmentDensity: 0.86,
-        detailStrength: 0.42,
+        detailStrength: 0.55,
         diffuseLightResponse: 0.56,
         shadowRetention: 0.78,
         maximumLightStops: 0.42,

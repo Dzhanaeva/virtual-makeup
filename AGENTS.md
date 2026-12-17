@@ -32,8 +32,9 @@ Current core technologies:
 ## Important files
 
 - `Virtual Makeup/Virtual_MakeupApp.swift`: SwiftUI app entry point.
-- `Virtual Makeup/ContentView.swift`: top-level UI, face detection status, lipstick presets, and
-  the temporary lip liner product/shade catalogue.
+- `Virtual Makeup/ContentView.swift`: top-level UI, face detection status, explicit lipstick
+  and blush product/shade catalogues, and the temporary lip liner catalogue. Blush products
+  own their shade IDs, finish, and density instead of being generated from finish/density pairs.
 - `Virtual Makeup/FaceTrackingView.swift`: thin SwiftUI/`ARSCNView` bridge.
 - `Virtual Makeup/FaceTrackingCoordinator.swift`: ARKit and MediaPipe callback orchestration,
   tracking state, smoothing, prediction, and render request scheduling. Gloss, oil, and satin
@@ -55,6 +56,8 @@ Current core technologies:
 - `Virtual Makeup/LipInnerBoundary.swift`: shared inner lip coverage and recessed-colour
   profile, including a full closed-mouth fill, the open-mouth cutout, and
   hysteretic ARKit mouth-closure classification.
+- `Virtual Makeup/LipTextureMath.swift`: liner pressure, asymmetric feathering and
+  wax transfer, plus deterministic UV noise shared with the CPU shimmer layer.
 - `Virtual Makeup/LipMeshRenderer.swift`, `LipTextureRenderer.swift`, and
   `MetalLipColorCompositor.swift`: SceneKit geometry, camera-aware lipstick and liner colour,
   and the independent soft lip liner mask. Both colour layers sample the same captured camera
@@ -62,9 +65,12 @@ Current core technologies:
   The screen-space mesh keeps the tracked outer contour as an exact UV/screen vertex ring
   and adds a separate outer carrier ring for feather coverage. The liner uses one closed
   reference based on the tracked outer UV landmarks. Its lower samples shift
-  slightly outward and taper back to the original corners; the lower mask is
-  narrower on the lip and extends a little past its edge. The upper stroke
-  retains its original profile. Material opacity controls pigment density
+  slightly outward and taper back to the original corners. Peak coverage sits
+  inside the tracked edge on both lips. Pressure increases at Cupid's bow
+  and softens at the lower centre, where the inward fade widens. Both arcs
+  fade at the corners. The cached alpha mask includes subtle wax grain fixed
+  in canonical UV space across texture resolutions.
+  Material opacity controls pigment density
   separately from the mask shape. Metal and CPU liner colour set pigment value
   from absolute camera pixel brightness before applying local light and shadow detail.
   All finishes combine pigment coverage and reflection coverage as separate
@@ -109,7 +115,21 @@ Current core technologies:
   approaches white. The strongest camera-derived satin reflections add a narrow white core
   over the softer product-coloured sheen on both Metal and CPU paths. Other finishes and liner retain their
   established sample mapping and finish response.
-- `Virtual Makeup/BlushRenderer.swift`: SceneKit blush rendering.
+- `Virtual Makeup/BlushTypes.swift` and `BlushRenderer.swift`: blush shades, three
+  coverage levels, matte and radiant finishes, and a soft AR face-surface layer
+  over the upper cheekbones rising toward the temples. The blush material uses
+  SceneKit multiply blending with a near-white pigment tint, so captured skin
+  texture, light, and shadow remain visible. Its contour samples are cached;
+  product density and user opacity are baked into the tint texture on style changes.
+  The radiant finish samples the captured camera luma at projected cheek vertices,
+  tracks the strongest local bright cluster on each cheek, and renders a small
+  moving white core with a soft surrounding halo over the pigment. The shine
+  fades at the edges and is nearly invisible when the face points straight at the camera;
+  cheek rotation restores its full response. The
+  coordinator paces that work to at most 10 Hz on a separate queue, skips busy frames, and
+  installs only a fresh result for the current face anchor. Blush style changes
+  pass through the coordinator's renderer-state lock; the face occluder masks
+  both cheek layers in profile.
 - `Virtual Makeup/VirtualMakeup-Bridging-Header.h`: Objective-C bridging header configured in
   the Xcode project.
 - `Virtual-Makeup-Info.plist`: app Info.plist, including camera permission text.
@@ -153,6 +173,13 @@ xcrun swiftc -module-cache-path /tmp/virtual-makeup-swift-cache "Virtual Makeup/
 
 It checks the CPU profile across mouth openings and lip thicknesses, and compares it with
 the production Metal functions across texture scales when a Metal GPU is available.
+
+For liner pressure, feathering, corner and mouth fades, and UV-stable wax grain:
+
+```sh
+xcrun swiftc -module-cache-path /tmp/virtual-makeup-swift-cache "Virtual Makeup/LipTextureMath.swift" scripts/check_lip_liner.swift -o /tmp/virtual-makeup-liner-check
+/tmp/virtual-makeup-liner-check
+```
 
 For temporal stability and source-frame projection math:
 

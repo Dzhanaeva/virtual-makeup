@@ -56,11 +56,6 @@ struct ContentView: View {
         }
     }
 
-    private struct BlushPreset {
-        let name: String
-        let color: UIColor
-    }
-
     private struct LinerShade: Identifiable {
         let productID: String
         let name: String
@@ -76,21 +71,40 @@ struct ContentView: View {
         let shades: [LinerShade]
     }
 
+    private struct BlushShade: Identifiable {
+        let productID: String
+        let name: String
+        let color: BlushColor
+
+        var id: String { productID }
+    }
+
+    private struct BlushProduct: Identifiable {
+        let id: String
+        let placeholderNumber: Int
+        let name: String
+        let finish: BlushFinish
+        let density: BlushDensity
+        let shades: [BlushShade]
+    }
+
     @State private var isFaceDetected = false
     @State private var selectedTool: MakeupTool = .lipstick
     @State private var selectedProductIndex = 0
     @State private var selectedShadeIndex = 0
     @State private var isShowingLipProductDetails = false
-    @State private var selectedBlushIndex = 0
     @State private var selectedLinerProductIndex = 0
     @State private var selectedLinerShadeIndex = 0
     @State private var isShowingLinerProductDetails = false
+    @State private var selectedBlushProductIndex = 0
+    @State private var selectedBlushShadeIndex = 0
+    @State private var isShowingBlushProductDetails = false
     // Real lipstick never fully replaces the captured lip colour. Start with
     // a translucent layer and keep a little camera detail even at the upper
     // end of the user control.
     @State private var lipstickOpacity = 1.0
-    @State private var blushOpacity = 0.55
-    @State private var linerOpacity = 0.76
+    @State private var linerOpacity = 0.53
+    @State private var blushOpacity = 0.8
     @State private var isShowingOriginal = false
 #if DEBUG
     @State private var lipShadingDebugMode: LipShadingDebugMode = .off
@@ -525,13 +539,6 @@ struct ContentView: View {
         ),
     ]
 
-    private let blushPresets: [BlushPreset] = [
-        BlushPreset(name: "Нежный розовый", color: UIColor(red: 0.95, green: 0.42, blue: 0.50, alpha: 1)),
-        BlushPreset(name: "Персиковый", color: UIColor(red: 0.96, green: 0.50, blue: 0.38, alpha: 1)),
-        BlushPreset(name: "Пыльная роза", color: UIColor(red: 0.75, green: 0.34, blue: 0.40, alpha: 1)),
-        BlushPreset(name: "Коралловый", color: UIColor(red: 0.93, green: 0.36, blue: 0.32, alpha: 1))
-    ]
-
     private let linerProducts: [LinerProduct] = [
         LinerProduct(
             id: "divage-lip-pencil",
@@ -564,6 +571,56 @@ struct ContentView: View {
         )
     ]
 
+    private let blushProducts: [BlushProduct] = [
+        BlushProduct(
+            id: "blush-matte-medium", placeholderNumber: 2, name: "Матовые · средние",
+            finish: .matte, density: .medium,
+            shades: [
+                BlushShade(productID: "VM-BL-201", name: "Нежный розовый", color: BlushColor(sourceSRGBHex: 0xE98C9B)),
+                BlushShade(productID: "VM-BL-202", name: "Персиковый", color: BlushColor(sourceSRGBHex: 0xED967C)),
+                BlushShade(productID: "VM-BL-203", name: "Пыльная роза", color: BlushColor(sourceSRGBHex: 0xBF7381)),
+                BlushShade(productID: "VM-BL-204", name: "Коралловый", color: BlushColor(sourceSRGBHex: 0xE37970))
+            ]
+        ),
+        BlushProduct(
+            id: "blush-matte-strong", placeholderNumber: 3, name: "Матовые · насыщенные",
+            finish: .matte, density: .strong,
+            shades: [
+                BlushShade(productID: "VM-BL-301", name: "Нежный розовый", color: BlushColor(sourceSRGBHex: 0xE98C9B)),
+                BlushShade(productID: "VM-BL-302", name: "Персиковый", color: BlushColor(sourceSRGBHex: 0xED967C)),
+                BlushShade(productID: "VM-BL-303", name: "Пыльная роза", color: BlushColor(sourceSRGBHex: 0xBF7381)),
+                BlushShade(productID: "VM-BL-304", name: "Коралловый", color: BlushColor(sourceSRGBHex: 0xE37970))
+            ]
+        ),
+        BlushProduct(
+            id: "blush-radiant-weak", placeholderNumber: 4, name: "Сияющие · лёгкие",
+            finish: .radiant, density: .weak,
+            shades: [
+                BlushShade(productID: "VM-BL-401", name: "Нежный розовый", color: BlushColor(sourceSRGBHex: 0xE98C9B)),
+                BlushShade(productID: "VM-BL-402", name: "Персиковый", color: BlushColor(sourceSRGBHex: 0xED967C)),
+                BlushShade(productID: "VM-BL-403", name: "Пыльная роза", color: BlushColor(sourceSRGBHex: 0xBF7381)),
+                BlushShade(productID: "VM-BL-404", name: "Коралловый", color: BlushColor(sourceSRGBHex: 0xE37970))
+            ]
+        ),
+        BlushProduct(
+            id: "blush-radiant-medium", placeholderNumber: 5, name: "SHIKstudio Tender Touch",
+            finish: .radiant, density: .medium,
+            shades: [
+                BlushShade(productID: "VM-BL-501", name: "02 Fusion", color: BlushColor(sourceSRGBHex: 0xC27571)),
+            ]
+        ),
+        BlushProduct(
+            id: "blush-radiant-strong", placeholderNumber: 6, name: "Сияющие · насыщенные",
+            finish: .radiant, density: .strong,
+            shades: [
+                BlushShade(productID: "VM-BL-601", name: "Нежный розовый", color: BlushColor(sourceSRGBHex: 0xE98C9B)),
+                BlushShade(productID: "VM-BL-602", name: "Персиковый", color: BlushColor(sourceSRGBHex: 0xED967C)),
+                BlushShade(productID: "VM-BL-603", name: "Пыльная роза", color: BlushColor(sourceSRGBHex: 0xBF7381)),
+                BlushShade(productID: "VM-BL-604", name: "Коралловый", color: BlushColor(sourceSRGBHex: 0xE37970))
+            ]
+        )
+    ]
+
     var body: some View {
         ZStack {
             FaceTrackingView(
@@ -579,8 +636,12 @@ struct ContentView: View {
                 linerColor: selectedLinerShade.color,
                 linerOpacity: isShowingOriginal ||
                     currentLipShadingDebugMode != .off ? 0 : linerOpacity,
-                blushColor: blushPresets[selectedBlushIndex].color,
-                blushOpacity: isShowingOriginal ? 0 : blushOpacity
+                blushStyle: BlushStyle(
+                    color: selectedBlushShade.color,
+                    density: selectedBlushProduct.density,
+                    finish: selectedBlushProduct.finish,
+                    opacity: isShowingOriginal ? 0 : blushOpacity
+                )
             )
             .ignoresSafeArea()
 
@@ -703,7 +764,7 @@ struct ContentView: View {
                     } else if selectedTool == .lipLiner {
                         linerProductAndShadePicker
                     } else {
-                        blushPicker
+                        blushProductAndShadePicker
                     }
                 }
                 .padding(.horizontal, 20)
@@ -915,49 +976,165 @@ struct ContentView: View {
         }
     }
 
-    private var blushPicker: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 14) {
-                ForEach(blushPresets.indices, id: \.self) { index in
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            selectedBlushIndex = index
-                        }
-                    } label: {
-                        VStack(spacing: 7) {
-                            Circle()
-                                .fill(Color(blushPresets[index].color))
-                                .frame(width: 38, height: 38)
-                                .overlay(
-                                    Circle().strokeBorder(
-                                        .white,
-                                        lineWidth: selectedBlushIndex == index ? 3 : 0
-                                    )
-                                )
-                                .scaleEffect(selectedBlushIndex == index ? 1.12 : 1)
+    @ViewBuilder
+    private var blushProductAndShadePicker: some View {
+        if isShowingBlushProductDetails {
+            selectedBlushProductPicker
+                .transition(.opacity.combined(with: .move(edge: .trailing)))
+        } else {
+            blushProductCatalog
+                .transition(.opacity.combined(with: .move(edge: .leading)))
+        }
+    }
 
-                            Text(blushPresets[index].name)
-                                .font(.caption2.weight(
-                                    selectedBlushIndex == index ? .semibold : .regular
-                                ))
-                                .foregroundStyle(.white.opacity(
-                                    selectedBlushIndex == index ? 1 : 0.78
-                                ))
-                                .multilineTextAlignment(.center)
-                                .lineLimit(2)
-                                .minimumScaleFactor(0.72)
-                                .frame(width: 82, height: 28, alignment: .top)
+    private var blushProductCatalog: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Продукты для щёк")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.white.opacity(0.72))
+                .padding(.horizontal, 4)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 14) {
+                    ForEach(blushProducts.indices, id: \.self) { index in
+                        let product = blushProducts[index]
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                selectedBlushProductIndex = index
+                                selectedBlushShadeIndex = 0
+                                isShowingBlushProductDetails = true
+                            }
+                        } label: {
+                            blushProductTile(product, isSelected: selectedBlushProductIndex == index)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(
+                            "Румяна \(product.name), \(product.finish.displayName.lowercased()) финиш, плотность \(product.density.displayName.lowercased())"
+                        )
+                        .accessibilityAddTraits(selectedBlushProductIndex == index ? .isSelected : [])
+                    }
+                }
+                .padding(.horizontal, 4)
+                .padding(.vertical, 3)
+            }
+        }
+    }
+
+    private var selectedBlushProductPicker: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    isShowingBlushProductDetails = false
+                }
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 30, height: 30)
+                    .background(.black.opacity(0.32))
+                    .clipShape(Circle())
+                    .overlay(
+                        Circle().strokeBorder(.white.opacity(0.50), lineWidth: 1)
+                    )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Вернуться к списку продуктов для щёк")
+            .padding(.top, 7)
+
+            blushProductTile(selectedBlushProduct, isSelected: true)
+
+            Rectangle()
+                .fill(.white.opacity(0.20))
+                .frame(width: 1, height: 76)
+                .padding(.horizontal, 2)
+
+            VStack(alignment: .leading, spacing: 7) {
+                HStack {
+                    Text("Оттенки")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.72))
+                    Spacer(minLength: 8)
+                    Text("ID: \(selectedBlushShade.productID)")
+                        .font(.system(size: 9, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.62))
+                        .lineLimit(1)
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 12) {
+                        ForEach(selectedBlushProduct.shades.indices, id: \.self) { index in
+                            let shade = selectedBlushProduct.shades[index]
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    selectedBlushShadeIndex = index
+                                }
+                            } label: {
+                                VStack(spacing: 5) {
+                                    Circle()
+                                        .fill(Color(shade.color.uiColor))
+                                        .frame(width: 40, height: 40)
+                                        .overlay(alignment: .topLeading) {
+                                            if selectedBlushProduct.finish == .radiant {
+                                                Capsule()
+                                                    .fill(.white.opacity(0.7))
+                                                    .frame(width: 17, height: 5)
+                                                    .rotationEffect(.degrees(-24))
+                                                    .offset(x: 8, y: 8)
+                                            }
+                                        }
+                                        .overlay(
+                                            Circle().strokeBorder(
+                                                .white,
+                                                lineWidth: selectedBlushShadeIndex == index ? 3 : 0
+                                            )
+                                        )
+                                        .scaleEffect(selectedBlushShadeIndex == index ? 1.08 : 1)
+
+                                    Text(shade.name)
+                                        .font(.caption2.weight(selectedBlushShadeIndex == index ? .semibold : .regular))
+                                        .foregroundStyle(.white.opacity(selectedBlushShadeIndex == index ? 1 : 0.78))
+                                        .lineLimit(1)
+
+                                    Text(shade.productID)
+                                        .font(.system(size: 8, design: .monospaced))
+                                        .foregroundStyle(.white.opacity(0.56))
+                                        .lineLimit(1)
+                                }
+                                .frame(width: 88)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Оттенок \(shade.name), ID товара \(shade.productID)")
+                            .accessibilityAddTraits(selectedBlushShadeIndex == index ? .isSelected : [])
                         }
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(blushPresets[index].name)
-                    .accessibilityAddTraits(
-                        selectedBlushIndex == index ? .isSelected : []
-                    )
+                    .padding(.horizontal, 3)
+                    .padding(.vertical, 3)
                 }
             }
-            .padding(.horizontal, 4)
-            .padding(.vertical, 3)
+        }
+    }
+
+    private func blushProductTile(_ product: BlushProduct, isSelected: Bool) -> some View {
+        VStack(spacing: 6) {
+            Circle()
+                .fill(isSelected ? Color.white : Color.black.opacity(0.32))
+                .frame(width: 44, height: 44)
+                .overlay {
+                    Text("\(product.placeholderNumber)")
+                        .font(.headline.monospacedDigit().weight(.bold))
+                        .foregroundStyle(isSelected ? .black : .white)
+                }
+                .overlay(
+                    Circle().strokeBorder(.white.opacity(0.88), lineWidth: isSelected ? 3 : 1)
+                )
+
+            Text(product.name)
+                .font(.caption2.weight(isSelected ? .semibold : .regular))
+                .foregroundStyle(.white.opacity(isSelected ? 1 : 0.76))
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
+                .minimumScaleFactor(0.70)
+                .frame(width: 96, height: 28, alignment: .top)
         }
     }
 
@@ -1145,6 +1322,14 @@ struct ContentView: View {
         selectedLinerProduct.shades[selectedLinerShadeIndex]
     }
 
+    private var selectedBlushProduct: BlushProduct {
+        blushProducts[selectedBlushProductIndex]
+    }
+
+    private var selectedBlushShade: BlushShade {
+        selectedBlushProduct.shades[selectedBlushShadeIndex]
+    }
+
     private var activeOpacity: Double {
         switch selectedTool {
         case .lipstick:
@@ -1190,7 +1375,7 @@ struct ContentView: View {
         case .lipLiner:
             return "Карандаш · \(selectedLinerProduct.name)"
         case .blush:
-            return selectedTool.rawValue
+            return "Румяна · \(selectedBlushProduct.name)"
         }
     }
 
@@ -1208,11 +1393,11 @@ struct ContentView: View {
     private var activeOpacityRange: ClosedRange<Double> {
         switch selectedTool {
         case .lipstick:
-            return 0.35...1
+            return 0.40...1
         case .lipLiner:
-            return 0...1
+            return 0.35...0.75
         case .blush:
-            return 0...0.85
+            return 0.40...1
         }
     }
 }
